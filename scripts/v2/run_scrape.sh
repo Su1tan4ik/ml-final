@@ -46,4 +46,16 @@ LOCK="$M/.train.lock"   # directory lock (mkdir is atomic; flock is missing on m
   fi
   # forecast for the new slot with the current model
   [ -f "$M/meta.json" ] && { "$PY" predict_v2.py; echo "predict exit $?"; }
+
+  # 3-week hourly forecast + nightly evaluation of stored forecasts: once a day after 04:00 Almaty
+  # (forecast_long.py --if-missing exits at once otherwise). Background + own lock, like training.
+  LLOCK="$M/.long.lock"
+  find "$LLOCK" -maxdepth 0 -mmin +180 -exec rmdir {} \; 2>/dev/null
+  if [ "$H" -ge 4 ] && mkdir "$LLOCK" 2>/dev/null; then
+    ( "$PY" forecast_long.py --if-missing; echo "forecast_long exit $?"; rmdir "$LLOCK" ) >> "$LOG" 2>&1 < /dev/null &
+  fi
+  # road closures from the city's Telegram channel: every 3 hours (first slot of the hour)
+  if [ $((H % 3)) -eq 0 ] && [ "$MIN" -lt 30 ]; then
+    "$PY" closures.py | tail -n 1; echo "closures exit ${PIPESTATUS[0]}"
+  fi
 } >> "$LOG" 2>&1

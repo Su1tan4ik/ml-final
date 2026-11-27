@@ -6,22 +6,31 @@ Endpoints:
   GET /api/slots             available time slots (latest first)
   GET /api/traffic?ts=&h=   GeoJSON of (edge, direction) scores for a slot (default latest);
                              h>0 = model forecast h*30 min ahead made at that slot
-  GET /api/route?a_lat&a_lon&b_lat&b_lon[&ts][&h]
-                             shortest-by-length vs fastest-with-traffic routes (pgRouting Dijkstra)
+  GET /api/route?a_lat&a_lon&b_lat&b_lon[&ts][&h][&at]
+                             shortest-by-length vs fastest-with-traffic routes (pgRouting Dijkstra);
+                             roads under an active closure are avoided
+  at=<datetime>              /api/traffic and /api/route: a future hour (3-week forecast, forecast_long)
+                             or a past one (what was observed then)
+  GET /api/closures, POST /api/closures/{id}/status    road closures (closures.py)
+  GET /api/eval              accuracy of stored forecasts vs what happened (forecast_long.py)
+  GET /api/compare?street&at one street at one hour: observed vs every forecast made for it
+  GET/POST /api/manual_checks                          manual comparison with 2GIS
 """
 from __future__ import annotations
 
 import json
 import os
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 
 from common import ROOT
 from db import connect
+from closures import ROUTING_MIN_CONF
 from features_v2 import GOOD_SLOT_SHARE, good_slots_sql
 
 WEB = Path(__file__).resolve().parent / "web"
@@ -81,9 +90,46 @@ def horizons():
     return {"made_at": ts.isoformat(), "horizons": [0] + [r[0] for r in hs]}
 
 
+def _at_source(cur, at: datetime):
+    """Scores for an arbitrary hour `at`: observed slot if it is in the past, otherwise the
+    latest 3-week forecast (hourly). Returns (subquery, description) or raises 404."""
+    at = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+    cur.execute("SELECT max(ts) FROM traffic_obs")
+    last = cur.fetchone()[0]
+    if last and at <= last + timedelta(minutes=29):
+        cur.execute("SELECT max(ts) FROM traffic_obs WHERE ts <= %s AND ts > %s - interval '1 hour'", (at, at))
+        slot = cur.fetchone()[0]
+        if slot is None:
+            raise HTTPException(404, "no observation near this time")
+        return _scores_sql(slot, 0), {"kind": "observed", "ts": slot.isoformat()}
+    cur.execute("SELECT made_on, start_ts, hours FROM forecast_long_run ORDER BY made_on DESC LIMIT 1")
+    run = cur.fetchone()
+    if not run:
+        raise HTTPException(404, "no 3-week forecast yet (forecast_long.py)")
+    made_on, start, hours = run
+    k = int((at - start) // timedelta(hours=1)) + 1
+    if not 1 <= k <= hours:
+        raise HTTPException(404, f"outside the forecast range ({start:%Y-%m-%d %H:%M} UTC + {hours} h)")
+    hour = start + timedelta(hours=k - 1)
+    return (f"SELECT edge_id, dir, score[{k}] / 100.0 AS score FROM forecast_long WHERE made_on = '{made_on}'",
+            {"kind": "long_forecast", "ts": hour.isoformat(), "made_on": str(made_on)})
+
+
 @app.get("/api/traffic")
-def traffic(ts: datetime | None = None, h: int = Query(0, ge=0, le=12)):
+def traffic(ts: datetime | None = None, h: int = Query(0, ge=0, le=12), at: datetime | None = None):
     with connect() as c, c.cursor() as cur:
+        if at is not None:
+            src, desc = _at_source(cur, at)
+            cur.execute("""
+                SELECT json_build_object('type','FeatureCollection','ts',%s::text,'h',0,'source',%s::json,'features',
+                       coalesce(json_agg(json_build_object(
+                         'type','Feature',
+                         'geometry', ST_AsGeoJSON(CASE WHEN o.dir = -1 THEN ST_Reverse(e.geom) ELSE e.geom END, 6)::json,
+                         'properties', json_build_object('edge_id', e.edge_id, 'dir', o.dir,
+                                       'score', round(o.score::numeric, 2),
+                                       'name', e.name, 'highway', e.highway))), '[]'::json))
+                FROM (""" + src + """) o JOIN road_edge e USING (edge_id)""", (desc["ts"], json.dumps(desc)))
+            return cur.fetchone()[0]
         ts = _slot(cur, ts, h)
         if ts is None:
             return {"type": "FeatureCollection", "features": [], "ts": None}
@@ -103,25 +149,52 @@ def traffic(ts: datetime | None = None, h: int = Query(0, ge=0, le=12)):
 
 ROUTE_EDGES_SQL = """
 SELECT e.edge_id AS id, e.source, e.target,
-  CASE WHEN '{mode}' = 'length' THEN e.cost
+  CASE WHEN z.edge_id IS NOT NULL THEN -1
+       WHEN '{mode}' = 'length' THEN e.cost
        ELSE e.length_m / (free_speed_ms(e.highway) * congestion_factor(coalesce(f.score, b.score))) END AS cost,
-  CASE WHEN e.reverse_cost < 0 THEN -1
+  CASE WHEN e.reverse_cost < 0 OR z.edge_id IS NOT NULL THEN -1
        WHEN '{mode}' = 'length' THEN e.reverse_cost
        ELSE e.length_m / (free_speed_ms(e.highway) * congestion_factor(coalesce(r.score, b.score))) END AS reverse_cost
 FROM road_edge e
 LEFT JOIN ({src}) f ON f.edge_id = e.edge_id AND f.dir = 1
 LEFT JOIN ({src}) r ON r.edge_id = e.edge_id AND r.dir = -1
 LEFT JOIN ({src}) b ON b.edge_id = e.edge_id AND b.dir = 0
+LEFT JOIN ({closed}) z ON z.edge_id = e.edge_id
 """
+
+
+def _active_closures_where(t: datetime) -> str:
+    """SQL condition: closure active at UTC time t (Almaty date within [starts_on, ends_on]; daily
+    window, possibly over midnight; a night window that started the evening before also counts)."""
+    t = t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+    loc = t.astimezone(timezone(timedelta(hours=5)))
+    d, tm, prev = loc.date().isoformat(), loc.time().strftime("%H:%M"), (loc.date() - timedelta(days=1)).isoformat()
+    return f"""status <> 'rejected' AND (
+        (time_from IS NULL AND '{d}' BETWEEN starts_on AND coalesce(ends_on, starts_on))
+     OR (time_from IS NOT NULL AND time_from < time_to AND '{tm}' >= time_from AND '{tm}' < time_to
+         AND '{d}' BETWEEN starts_on AND coalesce(ends_on, starts_on))
+     OR (time_from IS NOT NULL AND time_from >= time_to AND '{tm}' >= time_from
+         AND '{d}' BETWEEN starts_on AND coalesce(ends_on, starts_on))
+     OR (time_from IS NOT NULL AND time_from >= time_to AND '{tm}' < time_to
+         AND '{prev}' BETWEEN starts_on AND coalesce(ends_on, starts_on)))"""
+
+
+def _closed_sql(t: datetime | None) -> str:
+    """Edges to avoid at time t: active full closures that are confirmed or confident enough."""
+    if t is None:
+        return "SELECT 0 AS edge_id WHERE false"
+    return (f"SELECT DISTINCT unnest(edge_ids) AS edge_id FROM road_closure WHERE kind = 'full' "
+            f"AND (status = 'confirmed' OR confidence >= {ROUTING_MIN_CONF}) AND {_active_closures_where(t)}")
 
 NEAREST_SQL = """SELECT node_id FROM road_node
                  WHERE node_id IN (SELECT source FROM road_edge UNION SELECT target FROM road_edge)
                  ORDER BY geom <-> ST_SetSRID(ST_MakePoint(%s, %s), 4326) LIMIT 1"""
 
 
-def _route(cur, a, b, ts, mode, h=0):
-    src = _scores_sql(ts, h) if ts else "SELECT 0 AS edge_id, 0 AS dir, 1.5::real AS score WHERE false"
-    edges_sql = ROUTE_EDGES_SQL.format(mode=mode, src=src)
+def _route(cur, a, b, ts, mode, h=0, src=None, when=None):
+    if src is None:
+        src = _scores_sql(ts, h) if ts else "SELECT 0 AS edge_id, 0 AS dir, 1.5::real AS score WHERE false"
+    edges_sql = ROUTE_EDGES_SQL.format(mode=mode, src=src, closed=_closed_sql(when))
     cur.execute("""
         WITH p AS (SELECT * FROM pgr_dijkstra(%s, %s::bigint, %s::bigint, directed => true)),
         seg AS (
@@ -146,14 +219,25 @@ def _route(cur, a, b, ts, mode, h=0):
 
 @app.get("/api/route")
 def route(a_lat: float, a_lon: float, b_lat: float, b_lon: float, ts: datetime | None = None,
-          h: int = Query(0, ge=0, le=12)):
+          h: int = Query(0, ge=0, le=12), at: datetime | None = None):
     with connect() as c, c.cursor() as cur:
-        ts = _slot(cur, ts, h)
         cur.execute(NEAREST_SQL, (a_lon, a_lat)); a = cur.fetchone()[0]
         cur.execute(NEAREST_SQL, (b_lon, b_lat)); b = cur.fetchone()[0]
-        out = {"ts": ts.isoformat() if ts else None, "h": h,
-               "shortest": _route(cur, a, b, ts, "length", h),
-               "fastest": _route(cur, a, b, ts, "time", h)}
+        if at is not None:
+            src, desc = _at_source(cur, at)
+            when = datetime.fromisoformat(desc["ts"])
+            out = {"ts": desc["ts"], "h": 0, "source": desc,
+                   "shortest": _route(cur, a, b, None, "length", src=src, when=when),
+                   "fastest": _route(cur, a, b, None, "time", src=src, when=when)}
+        else:
+            ts = _slot(cur, ts, h)
+            when = ts + timedelta(minutes=30 * h) if ts else None
+            out = {"ts": ts.isoformat() if ts else None, "h": h,
+                   "shortest": _route(cur, a, b, ts, "length", h, when=when),
+                   "fastest": _route(cur, a, b, ts, "time", h, when=when)}
+        if when is not None:
+            cur.execute(f"SELECT count(*) FROM ({_closed_sql(when)}) z")
+            out["closed_edges"] = cur.fetchone()[0]
     if not out["shortest"]:
         raise HTTPException(404, "no route between these points")
     return out
@@ -342,4 +426,175 @@ def street(name: str):
                         round(avg(ST_Y(ST_Centroid(geom)))::numeric, 6) AS lat,
                         round(avg(ST_X(ST_Centroid(geom)))::numeric, 6) AS lon
                  FROM road_edge WHERE name = %s""", (name,))[0]
-    return {"name": name, "info": info, "history": hist, "forecast": fc}
+    long = _q("""SELECT r.start_ts + (u.k - 1) * interval '1 hour' AS ts,
+                        round((sum(e.length_m * u.s) / sum(e.length_m) / 100)::numeric, 2) AS score
+                 FROM forecast_long f JOIN road_edge e USING (edge_id)
+                 JOIN forecast_long_run r ON r.made_on = f.made_on
+                 CROSS JOIN LATERAL unnest(f.score) WITH ORDINALITY AS u(s, k)
+                 WHERE e.name = %s AND f.made_on = (SELECT max(made_on) FROM forecast_long_run)
+                 GROUP BY r.start_ts, u.k ORDER BY u.k""", (name,))
+    cl = _q("""SELECT id, street, from_street, to_street, starts_on, ends_on, time_from, time_to, kind,
+                      round(confidence::numeric, 2) AS confidence, status, snippet
+               FROM road_closure WHERE edge_ids && (SELECT array_agg(edge_id) FROM road_edge WHERE name = %s)
+                 AND coalesce(ends_on, starts_on) >= current_date - 1 AND status <> 'rejected'
+               ORDER BY starts_on""", (name,))
+    return {"name": name, "info": info, "history": hist, "forecast": fc, "long": long, "closures": cl}
+
+
+# ---------------------------------------------------------------- closures
+@app.get("/api/closures")
+def closures(at: datetime | None = None, days: int = Query(45, le=365)):
+    """Closures parsed from the city's Telegram channel: list (recent + upcoming) and a GeoJSON of
+    the ones active at `at` (default: now). `routing` = avoided by the route planner."""
+    at = at or datetime.now(timezone.utc)
+    items = _q(f"""SELECT c.id, c.street, c.from_street, c.to_street, c.starts_on, c.ends_on, c.time_from, c.time_to,
+                          c.kind, round(c.confidence::numeric, 2) AS confidence, c.status, c.snippet,
+                          cardinality(c.edge_ids) AS edges, p.url, p.posted_at,
+                          ({_active_closures_where(at)}) AS active,
+                          (c.kind = 'full' AND (c.status = 'confirmed' OR c.confidence >= {ROUTING_MIN_CONF})) AS routing
+                   FROM road_closure c JOIN closure_post p USING (source, post_id)
+                   WHERE coalesce(c.ends_on, c.starts_on) >= current_date - %s
+                   ORDER BY c.starts_on DESC, c.id""", (days,))
+    with connect() as c, c.cursor() as cur:
+        cur.execute(f"""SELECT json_build_object('type','FeatureCollection','features', coalesce(json_agg(json_build_object(
+                          'type','Feature','geometry', ST_AsGeoJSON(e.geom, 6)::json,
+                          'properties', json_build_object('closure_id', z.id, 'street', z.street, 'kind', z.kind,
+                                                          'confidence', z.confidence, 'status', z.status))), '[]'::json))
+                        FROM (SELECT id, street, kind, confidence, status, unnest(edge_ids) AS edge_id FROM road_closure
+                              WHERE {_active_closures_where(at)}) z JOIN road_edge e USING (edge_id)""")
+        geo = cur.fetchone()[0]
+    fetched = _q("SELECT max(fetched_at) AS t, count(*) AS posts FROM closure_post")[0]
+    return {"at": at.isoformat(), "items": items, "active": geo, "fetched": fetched,
+            "routing_min_confidence": ROUTING_MIN_CONF}
+
+
+@app.post("/api/closures/{cid}/status")
+def closure_status(cid: int, status: str = Query(..., pattern="^(auto|confirmed|rejected)$")):
+    with connect() as c:
+        n = c.execute("UPDATE road_closure SET status = %s WHERE id = %s", (status, cid)).rowcount
+    if not n:
+        raise HTTPException(404, "no such closure")
+    return {"id": cid, "status": status}
+
+
+# ---------------------------------------------------------------- forecast vs reality
+@app.get("/api/eval")
+def evaluation():
+    """Accuracy of stored forecasts against what Yandex showed later (forecast_long.py, nightly)."""
+    agg = """sum(n) AS n, round((sum(mae * n) / sum(n))::numeric, 3) AS mae,
+             round((sum(mae_base * n_base) / nullif(sum(n_base), 0))::numeric, 3) AS mae_base,
+             round((sum(bias * n) / sum(n))::numeric, 3) AS bias,
+             round(2 * sum(tp)::numeric / nullif(2 * sum(tp) + sum(fp) + sum(fn), 0), 3) AS f1,
+             round(2 * sum(tp_base)::numeric / nullif(2 * sum(tp_base) + sum(fp_base) + sum(fn_base), 0), 3) AS f1_base,
+             count(DISTINCT target_date) AS days"""
+    return {
+        "long_by_lead": _q(f"SELECT lead, {agg} FROM forecast_eval WHERE kind = 'long' GROUP BY lead ORDER BY lead"),
+        "short_by_h": _q(f"SELECT lead AS h, {agg} FROM forecast_eval WHERE kind = 'short' GROUP BY lead ORDER BY lead"),
+        "long_daily": _q(f"""SELECT target_date, CASE WHEN lead <= 1 THEN '1' WHEN lead <= 7 THEN '2-7'
+                                  WHEN lead <= 14 THEN '8-14' ELSE '15-21' END AS lead_group, {agg}
+                             FROM forecast_eval WHERE kind = 'long' GROUP BY 1, 2 ORDER BY 1, 2"""),
+        "short_daily": _q(f"SELECT target_date, lead AS h, {agg} FROM forecast_eval WHERE kind = 'short' "
+                          "GROUP BY 1, 2 ORDER BY 1, 2"),
+        "runs": _q("""SELECT made_on, made_at, start_ts, hours, units, method LIKE 'backfill%%' AS backfill, seconds
+                      FROM forecast_long_run ORDER BY made_on DESC LIMIT 60"""),
+    }
+
+
+def _level(score):
+    """Score -> map colour level as in 2GIS/Yandex: 1 green .. 5 dark red (boundaries between
+    the pixel class scores 1.5 / 3.5 / 5.5 / 7.5 / 9.5)."""
+    if score is None:
+        return None
+    s = float(score)
+    return 1 if s < 2.5 else 2 if s < 4.5 else 3 if s < 6.5 else 4 if s < 8.5 else 5
+
+
+def _compare(name: str, at: datetime) -> dict:
+    at = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+    hour = at.replace(minute=0, second=0, microsecond=0)
+    obs = _q("""SELECT round((sum(e.length_m * o.score) / sum(e.length_m))::numeric, 2) AS score,
+                       count(DISTINCT o.ts) AS slots, count(*) AS units
+                FROM traffic_obs o JOIN road_edge e USING (edge_id)
+                WHERE e.name = %s AND o.ts >= %s AND o.ts < %s + interval '1 hour'""", (name, hour, hour))[0]
+    short = _q("""SELECT (extract(epoch FROM f.target_ts - f.made_at) / 1800)::int AS h, f.made_at, f.target_ts,
+                         round((sum(e.length_m * f.score) / sum(e.length_m))::numeric, 2) AS score
+                  FROM forecast f JOIN road_edge e USING (edge_id)
+                  WHERE e.name = %s AND f.target_ts >= %s AND f.target_ts < %s + interval '1 hour'
+                  GROUP BY 1, 2, 3 ORDER BY 1, 3""", (name, hour, hour))
+    long = _q("""SELECT r.made_on, r.method LIKE 'backfill%%' AS backfill,
+                        (%s::timestamptz - r.start_ts) AS ahead,
+                        round((sum(e.length_m * f.score[(extract(epoch FROM %s::timestamptz - r.start_ts) / 3600)::int + 1])
+                               / sum(e.length_m) / 100)::numeric, 2) AS score
+                 FROM forecast_long_run r JOIN forecast_long f ON f.made_on = r.made_on
+                 JOIN road_edge e USING (edge_id)
+                 WHERE e.name = %s AND %s::timestamptz >= r.start_ts
+                   AND %s::timestamptz < r.start_ts + r.hours * interval '1 hour'
+                 GROUP BY r.made_on, r.method, r.start_ts ORDER BY r.made_on DESC""",
+              (hour, hour, name, hour, hour))
+    for r in long:
+        r["days_ahead"] = round(r.pop("ahead").total_seconds() / 86400, 1)
+        r["level"] = _level(r["score"])
+    for r in short:
+        r["level"] = _level(r["score"])
+    cl = _q(f"""SELECT id, street, from_street, to_street, kind, round(confidence::numeric, 2) AS confidence, status
+                FROM road_closure WHERE edge_ids && (SELECT array_agg(edge_id) FROM road_edge WHERE name = %s)
+                  AND {_active_closures_where(hour)}""", (name,))
+    return {"street": name, "hour": hour.isoformat(), "observed": {**obs, "level": _level(obs["score"])},
+            "short": short, "long": long, "closures": cl}
+
+
+@app.get("/api/compare")
+def compare(street: str, at: datetime):
+    return _compare(street, at)
+
+
+class ManualCheck(BaseModel):
+    street: str = Field(min_length=2, max_length=200)
+    at: datetime
+    gis_level: int = Field(ge=0, le=5)        # 0 = no data on 2GIS, 1 green .. 5 dark red
+    note: str | None = Field(default=None, max_length=500)
+
+
+@app.post("/api/manual_checks")
+def add_manual_check(m: ManualCheck):
+    at = m.at if m.at.tzinfo else m.at.replace(tzinfo=timezone.utc)
+    with connect() as c:
+        if not c.execute("SELECT 1 FROM road_edge WHERE name = %s LIMIT 1", (m.street,)).fetchone():
+            raise HTTPException(404, "unknown street")
+        cid = c.execute("INSERT INTO manual_check (street, at, gis_level, note) VALUES (%s, %s, %s, %s) RETURNING id",
+                        (m.street, at.replace(minute=0, second=0, microsecond=0), m.gis_level, m.note)).fetchone()[0]
+    return {"id": cid}
+
+
+@app.delete("/api/manual_checks/{cid}")
+def delete_manual_check(cid: int):
+    with connect() as c:
+        c.execute("DELETE FROM manual_check WHERE id = %s", (cid,))
+    return {"id": cid}
+
+
+@app.get("/api/manual_checks")
+def manual_checks(limit: int = Query(100, le=500)):
+    """Each manual 2GIS check next to what Yandex showed and what we had forecast for that hour,
+    plus agreement shares (same colour level, or off by at most one level)."""
+    rows = _q("SELECT id, street, at, gis_level, note, created_at FROM manual_check ORDER BY at DESC LIMIT %s", (limit,))
+    out = []
+    for r in rows:
+        cmp = _compare(r["street"], r["at"])
+        best_short = min(cmp["short"], key=lambda x: x["h"]) if cmp["short"] else None
+        day_before = min((x for x in cmp["long"] if x["days_ahead"] >= 0.5), key=lambda x: x["days_ahead"], default=None)
+        out.append({**r, "yandex": cmp["observed"]["level"], "yandex_score": cmp["observed"]["score"],
+                    "short": best_short and {"h": best_short["h"], "score": best_short["score"], "level": best_short["level"]},
+                    "long": day_before and {"days_ahead": day_before["days_ahead"], "score": day_before["score"],
+                                            "level": day_before["level"]}})
+
+    def agree(key):
+        pairs = [(r["gis_level"], (r[key] if key == "yandex" else (r[key] or {}).get("level")))
+                 for r in out if r["gis_level"] > 0]
+        pairs = [(g, v) for g, v in pairs if v is not None]
+        if not pairs:
+            return None
+        return {"n": len(pairs), "same": round(sum(g == v for g, v in pairs) / len(pairs), 3),
+                "within_1": round(sum(abs(g - v) <= 1 for g, v in pairs) / len(pairs), 3)}
+    return {"items": out, "agreement": {"yandex_vs_2gis": agree("yandex"), "short_vs_2gis": agree("short"),
+                                        "long_vs_2gis": agree("long")}}

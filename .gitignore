@@ -8,3 +8,6 @@ data/osm/
 data/v2_experiment/
 data/v2/
 models_v2/
+
+# CatBoost training logs (experiments/)
+catboost_info/

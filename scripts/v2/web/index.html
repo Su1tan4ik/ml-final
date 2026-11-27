@@ -7,6 +7,8 @@
 <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet">
 <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/hammerjs@2.0.8/hammer.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom@2.2.0/dist/chartjs-plugin-zoom.min.js"></script>
 <style>
   :root { --bg:#111317; --card:#1a1d23; --line:#2a2e36; --text:#e6e6e6; --muted:#9aa0a6; --accent:#3d8bff;
           --g:#3cb44b; --y:#f0c828; --o:#f0821e; --r:#dc2828; --dr:#780000; }
@@ -57,6 +59,7 @@
   .rec .top { display: flex; gap: 10px; align-items: flex-start; }
   .rec .ic { font-size: 24px; line-height: 1; }
   .rec .t { font-weight: 600; }
+  .seg { display: inline-flex; gap: 4px; } .seg button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
   .kv { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--muted); font-size: 12px; }
   .kv b { color: var(--text); font-weight: 500; }
   .arch { display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px; }
@@ -64,6 +67,12 @@
   .arch .box b { display: block; margin-bottom: 4px; }
   .arch .arrow { align-self: center; color: var(--muted); font-size: 20px; }
   a { color: var(--accent); cursor: pointer; }
+  input { background: #2d313a; color: #ddd; border: 1px solid #444; border-radius: 6px; padding: 3px 7px; font-size: 13px; color-scheme: dark; }
+  .lv { display: inline-block; min-width: 22px; padding: 1px 6px; border-radius: 6px; color: #111; font-weight: 600; text-align: center; }
+  .lv0 { background: #555; color: #ddd; } .lv1 { background: #3cb44b; } .lv2 { background: #f0c828; } .lv3 { background: #f0821e; }
+  .lv4 { background: #dc2828; color: #fff; } .lv5 { background: #780000; color: #fff; }
+  .lvbtn button.on { outline: 2px solid #fff; }
+  tr.act td { background: #2a1d1d; }
   .maplibregl-popup-content { background: #1a1d23; color: #e6e6e6; }
   .maplibregl-popup-tip { border-top-color: #1a1d23 !important; border-bottom-color: #1a1d23 !important; }
 </style>
@@ -74,6 +83,8 @@
   <button class="tab on" data-tab="map">Карта</button>
   <button class="tab" data-tab="dash">Дашборд</button>
   <button class="tab" data-tab="fc">Прогноз</button>
+  <button class="tab" data-tab="check">Сверка</button>
+  <button class="tab" data-tab="closures">Перекрытия</button>
   <button class="tab" data-tab="models">Модели</button>
   <button class="tab" data-tab="recs">Рекомендации</button>
   <button class="tab" data-tab="coll">Сбор данных</button>
@@ -88,6 +99,9 @@
   <div class="panel">
     <div class="muted" id="slot">загрузка…</div>
     <div style="margin-top:6px">Показать: <select id="h"><option value="0">сейчас</option></select></div>
+    <div style="margin-top:6px">или на дату: <input type="datetime-local" id="at" step="3600"> <button id="at-clear" title="вернуться к «сейчас»">×</button></div>
+    <div class="muted" style="font-size:12px;margin-top:2px">будущее — прогноз на 3 недели (типичная неделя), прошлое — что было</div>
+    <label style="display:block;margin-top:6px"><input type="checkbox" id="show-cl" checked> перекрытия <span class="sw" style="background:#ff3df5"></span><span id="cl-count" class="muted"></span></label>
     <div class="legend" style="margin-top:6px">
       <span style="background:var(--g)"></span>свободно <span style="background:var(--y)"></span>
       <span style="background:var(--o)"></span><span style="background:var(--r)"></span>
@@ -124,12 +138,72 @@
 <!-- ============================ FORECAST ============================ -->
 <section id="tab-fc">
   <h2>Прогноз по улице</h2>
-  <p class="sub">Наблюдения (балл, взвешенный по длине участков улицы) и последний прогноз модели XGBoost
-    на +30 / +60 / +120 минут. Улицу можно выбрать здесь или кликнуть по ней на карте.</p>
+  <p class="sub">Наблюдения (балл, взвешенный по длине участков улицы), последний прогноз модели
+    на +30 / +60 / +120 минут и почасовой прогноз на 3 недели вперёд («типичная неделя» с учётом праздников).
+    Улицу можно выбрать здесь или кликнуть по ней на карте.</p>
   <div style="margin-bottom:12px">Улица: <select id="fc-street" style="min-width:320px"></select></div>
   <div class="grid g4" id="fc-stats"></div>
-  <div class="card" style="margin-top:14px"><h3 id="fc-title"></h3><div class="chart" style="height:320px"><canvas id="ch-fc"></canvas></div>
+  <div class="card" style="margin-top:14px">
+    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:10px">
+      <h3 id="fc-title" style="margin:0;margin-right:auto"></h3>
+      <span class="seg" id="fc-range"><button data-r="6">6 ч</button><button data-r="24" class="on">24 ч</button><button data-r="72">3 дня</button><button data-r="-1">+3 недели</button><button data-r="0">всё</button></span>
+    </div>
+    <div class="muted" style="font-size:12px;margin-bottom:6px">колёсико / щипок — приблизить · перетащить — сдвинуть · Shift + выделить мышью — приблизить область · двойной клик — вернуть период</div>
+    <div class="chart" style="height:340px"><canvas id="ch-fc"></canvas></div>
     <div class="muted" id="fc-foot" style="margin-top:8px;font-size:12px"></div></div>
+  <div class="card" style="margin-top:14px" id="fc-cl-card"><h3>Перекрытия на этой улице</h3><div id="fc-cl"></div></div>
+</section>
+
+<!-- ============================ CHECK (forecast vs reality, 2GIS) ============================ -->
+<section id="tab-check">
+  <h2>Сверка прогнозов с реальностью</h2>
+  <p class="sub">Все прогнозы сохраняются: краткосрочные (+30/60/120 мин) — 28 дней, на 3 недели — навсегда.
+    Каждую ночь они сравниваются с тем, что потом показал Яндекс (выборка 10% участков, почасовые средние).
+    Ориентир для прогноза на недели — «как в этот час неделю назад», для краткосрочного — «как в момент прогноза».</p>
+  <div id="ev-note"></div>
+  <div class="grid g2">
+    <div class="card"><h3>Прогноз на 3 недели: ошибка по дальности</h3><div class="chart"><canvas id="ch-ev-long"></canvas></div>
+      <table id="ev-long" style="margin-top:8px"><thead><tr><th>Дней вперёд</th><th class="n">MAE прогноз</th><th class="n">MAE «неделю назад»</th>
+        <th class="n">F1 пробок</th><th class="n">F1 «неделю назад»</th><th class="n">Дней</th></tr></thead><tbody></tbody></table></div>
+    <div class="card"><h3>Краткосрочный прогноз</h3>
+      <table id="ev-short"><thead><tr><th>Горизонт</th><th class="n">MAE прогноз</th><th class="n">MAE «как сейчас»</th>
+        <th class="n">F1 пробок</th><th class="n">F1 «как сейчас»</th><th class="n">Дней</th></tr></thead><tbody></tbody></table>
+      <div class="chart" style="margin-top:10px"><canvas id="ch-ev-short"></canvas></div></div>
+  </div>
+  <div class="card" style="margin-top:14px">
+    <h3>Улица в конкретный час: прогнозы против факта и 2GIS</h3>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+      Улица: <input id="cmp-street" list="cmp-streets" style="min-width:300px"><datalist id="cmp-streets"></datalist>
+      Время (Алматы): <input type="datetime-local" id="cmp-at" step="3600">
+      <button id="cmp-now">сейчас</button> <button class="primary" id="cmp-go">показать</button>
+    </div>
+    <div id="cmp-out" style="margin-top:12px"></div>
+    <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--line)">
+      <b>Что показал 2GIS на этой улице в этот час:</b>
+      <span class="lvbtn" id="gis-lv"><button data-l="1" class="lv lv1">зелёный</button> <button data-l="2" class="lv lv2">жёлтый</button>
+        <button data-l="3" class="lv lv3">оранжевый</button> <button data-l="4" class="lv lv4">красный</button>
+        <button data-l="5" class="lv lv5">бордовый</button> <button data-l="0" class="lv lv0">нет данных</button></span>
+      <input id="gis-note" placeholder="заметка (необязательно)" style="min-width:220px"> <button class="primary" id="gis-save">сохранить проверку</button>
+      <span id="gis-msg" class="muted"></span>
+      <div class="muted" style="font-size:12px;margin-top:4px">Откройте 2GIS (слой «Пробки»), найдите улицу и выберите цвет, который преобладает на ней.
+        Лучше проверять в текущий час — тогда рядом будет и факт Яндекса, и наши прогнозы на это время.</div>
+    </div>
+  </div>
+  <div class="card" style="margin-top:14px"><h3>Ручные проверки 2GIS</h3><div id="mc-agree" class="kv" style="margin-bottom:8px"></div>
+    <table id="mc"><thead><tr><th>Час (Алматы)</th><th>Улица</th><th>2GIS</th><th>Яндекс (факт)</th><th>Прогноз 30–120 мин</th>
+      <th>Прогноз на недели</th><th>Заметка</th><th></th></tr></thead><tbody></tbody></table></div>
+</section>
+
+<!-- ============================ CLOSURES ============================ -->
+<section id="tab-closures">
+  <h2>Перекрытия дорог</h2>
+  <p class="sub">Источник — официальный Telegram-канал Управления городской мобильности Алматы
+    (<a href="https://t.me/s/AlmatyJoly" target="_blank" rel="noopener">@AlmatyJoly</a>), читается каждые 3 часа.
+    Улица, участок «от … до …», даты и часы извлекаются из текста автоматически, поэтому у каждой записи есть
+    уверенность. Маршрут объезжает полные перекрытия с уверенностью ≥ <span id="cl-min"></span> или подтверждённые вручную.
+    Если запись распознана неверно — отклоните её.</p>
+  <div id="cl-meta" class="muted" style="margin-bottom:8px"></div>
+  <div class="card"><div id="cl"></div></div>
 </section>
 
 <!-- ============================ MODELS ============================ -->
@@ -223,6 +297,11 @@ const local = ts => new Date(ts).toLocaleString('ru-RU', { timeZone: 'Asia/Almat
 const hm = ts => new Date(ts).toLocaleTimeString('ru-RU', { timeZone: 'Asia/Almaty', hour: '2-digit', minute: '2-digit' });
 const scoreCol = s => s >= 8.5 ? '#780000' : s >= 6.5 ? '#dc2828' : s >= 4.5 ? '#f0821e' : s >= 2.5 ? '#f0c828' : '#3cb44b';
 const stat = (l, v, s = '') => `<div class="card stat"><div class="l">${l}</div><div class="v">${v}</div><div class="s">${s}</div></div>`;
+// <input type=datetime-local> values are Almaty time (UTC+5, no DST)
+const fromLocalInput = v => v ? new Date(v + ':00+05:00') : null;
+const toLocalInput = d => new Date(d.getTime() + 5 * 3600000).toISOString().slice(0, 16);
+const lvl = (l, txt) => l == null ? '—' : `<span class="lv lv${l}">${txt ?? ['нет', '1', '2', '3', '4', '5'][l]}</span>`;
+const scoreLvl = s => s == null ? null : s < 2.5 ? 1 : s < 4.5 ? 2 : s < 6.5 ? 3 : s < 8.5 ? 4 : 5;
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 Chart.defaults.color = '#9aa0a6'; Chart.defaults.borderColor = '#2a2e36'; Chart.defaults.font.size = 12;
 const charts = {};
@@ -237,7 +316,7 @@ const dataNote = (slots, what) => {
 
 // ---------------------------------------------------------------- tabs
 const loaded = {};
-const loaders = { dash: loadDash, fc: loadFc, models: loadModels, recs: loadRecs, coll: loadColl };
+const loaders = { dash: loadDash, fc: loadFc, models: loadModels, recs: loadRecs, coll: loadColl, check: loadCheck, closures: loadClosures };
 function show(tab) {
   document.querySelectorAll('header .tab').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
   document.querySelectorAll('main section').forEach(s => s.classList.toggle('on', s.id === 'tab-' + tab));
@@ -261,6 +340,7 @@ const map = new maplibregl.Map({
 const scoreColor = ['step', ['get', 'score'], '#3cb44b', 2.5, '#f0c828', 4.5, '#f0821e', 6.5, '#dc2828', 8.5, '#780000'];
 let pts = [], markers = [], routeMode = false, TRAFFIC = null;
 const H = () => +$('h').value;
+const AT = () => fromLocalInput($('at').value);            // null = use the horizon select
 
 map.on('load', async () => {
   map.addSource('traffic', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
@@ -280,10 +360,20 @@ map.on('load', async () => {
                  paint: { 'line-color': '#bbbbbb', 'line-width': 5, 'line-opacity': .55, 'line-dasharray': [2, 1] } });
   map.addLayer({ id: 'route-fast', type: 'line', source: 'routes', filter: ['==', ['get', 'kind'], 'fastest'],
                  paint: { 'line-color': '#3d8bff', 'line-width': 5, 'line-opacity': .9 } });
+  map.addSource('closures', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+  map.addLayer({ id: 'closures', type: 'line', source: 'closures',
+                 paint: { 'line-color': '#ff3df5', 'line-width': ['interpolate', ['linear'], ['zoom'], 11, 2, 15, 6],
+                          'line-dasharray': [1.5, 1], 'line-opacity': ['case', ['>=', ['get', 'confidence'], 0.6], 0.95, 0.5] } });
   map.addLayer({ id: 'labels', type: 'raster', source: 'labels' });
   const hz = await api('/api/horizons');
   hz.horizons.filter(h => h > 0).forEach(h => $('h').add(new Option(`прогноз +${30 * h} мин`, h)));
-  $('h').onchange = () => { loadTraffic(); if (pts.length === 2) drawRoute(); };
+  $('h').onchange = () => { $('at').value = ''; loadTraffic(); if (pts.length === 2) drawRoute(); };
+  const now = new Date();
+  $('at').min = toLocalInput(new Date(now.getTime() - 14 * 86400000));
+  $('at').max = toLocalInput(new Date(now.getTime() + 21 * 86400000));
+  $('at').onchange = () => { loadTraffic(); if (pts.length === 2) drawRoute(); };
+  $('at-clear').onclick = () => { $('at').value = ''; loadTraffic(); if (pts.length === 2) drawRoute(); };
+  $('show-cl').onchange = () => map.setLayoutProperty('closures', 'visibility', $('show-cl').checked ? 'visible' : 'none');
   loadTraffic();
   map.on('mouseenter', 'traffic', () => map.getCanvas().style.cursor = 'pointer');
   map.on('mouseleave', 'traffic', () => map.getCanvas().style.cursor = '');
@@ -291,11 +381,27 @@ map.on('load', async () => {
 
 async function loadTraffic() {
   $('slot').textContent = 'загрузка…';
-  const fc = await api(`/api/traffic?h=${H()}`);
+  const at = AT();
+  $('h').disabled = !!at;
+  let fc;
+  try { fc = await api(at ? `/api/traffic?at=${at.toISOString()}` : `/api/traffic?h=${H()}`); }
+  catch (e) { $('slot').textContent = at ? 'на эту дату данных нет (прогноз — до 3 недель вперёд, история — по собранным срезам)' : 'ошибка загрузки'; return; }
   TRAFFIC = fc;
   map.getSource('traffic').setData(fc);
-  $('slot').textContent = fc.ts ? `срез: ${local(fc.ts)}${H() ? ` · прогноз +${30 * H()} мин` : ''} · ${int(fc.features.length)} участков`
-                                : 'нет данных в БД';
+  const src = fc.source;
+  $('slot').textContent = !fc.ts ? 'нет данных в БД'
+    : src ? (src.kind === 'observed' ? `было: срез ${local(fc.ts)}` : `прогноз на ${local(fc.ts)} (типичная неделя, расчёт от ${src.made_on})`) + ` · ${int(fc.features.length)} участков`
+    : `срез: ${local(fc.ts)}${H() ? ` · прогноз +${30 * H()} мин` : ''} · ${int(fc.features.length)} участков`;
+  const when = at || new Date(new Date(fc.ts).getTime() + 30 * 60000 * (src ? 0 : H()));
+  loadMapClosures(when);
+}
+async function loadMapClosures(when) {
+  try {
+    const d = await api(`/api/closures?at=${when.toISOString()}&days=7`);
+    map.getSource('closures').setData(d.active);
+    const n = d.items.filter(i => i.active).length;
+    $('cl-count').textContent = n ? ` · сейчас ${n}` : ' · нет активных';
+  } catch (e) { $('cl-count').textContent = ''; }
 }
 
 map.on('click', async e => {
@@ -306,13 +412,22 @@ map.on('click', async e => {
     if (pts.length === 2) drawRoute();
     return;
   }
-  const f = map.queryRenderedFeatures([[e.point.x - 4, e.point.y - 4], [e.point.x + 4, e.point.y + 4]], { layers: ['traffic'] })[0];
+  const box = [[e.point.x - 4, e.point.y - 4], [e.point.x + 4, e.point.y + 4]];
+  const cf = map.getLayer('closures') ? map.queryRenderedFeatures(box, { layers: ['closures'] })[0] : null;
+  if (cf) {
+    const q = cf.properties;
+    new maplibregl.Popup({ maxWidth: '280px' }).setLngLat(e.lngLat).setHTML(
+      `<b>⛔ Перекрытие: ${esc(q.street)}</b><br><span class="muted">${q.kind === 'full' ? 'полное' : 'частичное'} · уверенность ${q.confidence} · ${esc(q.status)}</span>` +
+      `<br><a onclick="show('closures')">все перекрытия →</a>`).addTo(map);
+    return;
+  }
+  const f = map.queryRenderedFeatures(box, { layers: ['traffic'] })[0];
   if (!f) return;
   const p = f.properties;
   const dirTxt = p.dir == 0 ? 'одностороннее / по оси' : 'одно из двух направлений';
   new maplibregl.Popup({ maxWidth: '280px' }).setLngLat(e.lngLat).setHTML(
     `<b>${esc(p.name || p.highway)}</b><br><span class="muted">${esc(p.highway)} · ${dirTxt}</span><br>` +
-    `балл <b style="color:${scoreCol(p.score)}">${p.score}</b>${H() ? ` (прогноз +${30 * H()} мин)` : ''}` +
+    `балл <b style="color:${scoreCol(p.score)}">${p.score}</b>${AT() ? ` (${TRAFFIC.source.kind === 'observed' ? 'было' : 'прогноз'} на ${local(TRAFFIC.ts)})` : H() ? ` (прогноз +${30 * H()} мин)` : ''}` +
     (p.name ? `<br><a onclick='openStreet(${JSON.stringify(p.name)})'>история и прогноз улицы →</a>` : '')).addTo(map);
 });
 
@@ -324,7 +439,8 @@ $('route-btn').onclick = () => {
 async function drawRoute() {
   const [a, b] = pts;
   $('route-info').textContent = 'считаю…';
-  const r = await fetch(`/api/route?a_lat=${a.lat}&a_lon=${a.lng}&b_lat=${b.lat}&b_lon=${b.lng}&h=${H()}`);
+  const at = AT();
+  const r = await fetch(`/api/route?a_lat=${a.lat}&a_lon=${a.lng}&b_lat=${b.lat}&b_lon=${b.lng}` + (at ? `&at=${at.toISOString()}` : `&h=${H()}`));
   if (!r.ok) { $('route-info').textContent = 'маршрут не найден'; return; }
   const d = await r.json();
   map.getSource('routes').setData({ type: 'FeatureCollection', features:
@@ -333,7 +449,9 @@ async function drawRoute() {
   $('route-info').innerHTML =
     `<div><span class="sw" style="background:#3d8bff"></span><b>быстрый с учётом пробок:</b> ${f.length_km} км · ${f.time_min} мин</div>` +
     `<div><span class="sw" style="background:#bbb"></span>кратчайший: ${s.length_km} км · ${s.time_min} мин</div>` +
-    `<div class="muted">без пробок было бы ${f.time_free_min} мин · время по условным скоростям</div>`;
+    `<div class="muted">без пробок было бы ${f.time_free_min} мин · время по условным скоростям` +
+    (d.source ? ` · ${d.source.kind === 'observed' ? 'по факту' : 'по прогнозу'} на ${local(d.ts)}` : '') +
+    (d.closed_edges ? ` · объезд перекрытий (${d.closed_edges} участков)` : '') + `</div>`;
 }
 function clearRoute() {
   pts = []; markers.forEach(m => m.remove()); markers = [];
@@ -413,8 +531,42 @@ async function loadFc(name) {
   if (target) await drawStreet(target);
 }
 function openStreet(name) { show('fc'); loaded.fc = true; loadFc(name); }
+const HOUR = 3600000, ALMATY_MS = 5 * HOUR;
+let fcRange = 24, fcReq = 0;
+// round-hour ticks in Almaty time (UTC+5), step picked from the visible span
+function hourTicks(scale) {
+  const span = (scale.max - scale.min) / HOUR;
+  const step = [1, 2, 3, 6, 12, 24, 48].find(s => span / s <= 12) || 48;
+  const t0 = Math.ceil((scale.min + ALMATY_MS) / (step * HOUR)) * step * HOUR - ALMATY_MS;
+  scale.ticks = [];
+  for (let t = t0; t <= scale.max; t += step * HOUR) scale.ticks.push({ value: t });
+}
+// window: r > 0 — last r hours + the short forecast; -1 — last day + 3 weeks ahead; 0 — everything
+let fcAnchor = 0;                                // end of observations + short forecast
+function fcWindow(c) {
+  const all = c.data.datasets.flatMap(d => d.data.map(p => p.x));
+  const lo = Math.min(...all), hi = Math.max(...all);
+  if (fcRange > 0) return { min: Math.max(lo, fcAnchor - (fcRange + 2) * HOUR), max: fcAnchor + 0.25 * HOUR };
+  if (fcRange < 0) return { min: Math.max(lo, fcAnchor - 26 * HOUR), max: hi + HOUR };
+  return { min: lo, max: hi + HOUR };
+}
+function setFcRange(r) {
+  fcRange = r;
+  const c = charts['ch-fc'];
+  if (c) {
+    const w = fcWindow(c);
+    c.resetZoom('none');
+    c.options.scales.x.min = w.min; c.options.scales.x.max = w.max;
+    c.update('none');
+  }
+  // after the update: the zoom plugin's onZoomComplete clears the highlight
+  document.querySelectorAll('#fc-range button').forEach(b => b.classList.toggle('on', +b.dataset.r === r));
+}
+document.querySelectorAll('#fc-range button').forEach(b => b.onclick = () => setFcRange(+b.dataset.r));
 async function drawStreet(name) {
+  const my = ++fcReq;
   const d = await api('/api/street?name=' + encodeURIComponent(name));
+  if (my !== fcReq) return;                      // a newer street was selected meanwhile
   const last = d.history[d.history.length - 1];
   const fc = d.forecast;
   $('fc-stats').innerHTML =
@@ -426,15 +578,135 @@ async function drawStreet(name) {
   const H = d.history.map(r => ({ x: new Date(r.ts).getTime(), y: r.score }));
   const F = fc.length ? [{ x: new Date(last.ts).getTime(), y: last.score }, ...fc.map(r => ({ x: new Date(r.target_ts).getTime(), y: r.score }))] : [];
   const lbl = t => new Date(t).toLocaleString('ru-RU', { timeZone: 'Asia/Almaty', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+  const L = (d.long || []).map(r => ({ x: new Date(r.ts).getTime() + HOUR / 2, y: r.score }));   // hourly mean -> mid-hour
+  fcAnchor = (F.at(-1) || H.at(-1)).x;
+  const lo = H[0].x, hi = Math.max(fcAnchor, L.length ? L.at(-1).x : 0);
   chart('ch-fc', { type: 'line', data: { datasets: [
-      { label: 'наблюдение', data: H, borderColor: '#e6e6e6', backgroundColor: '#e6e6e6', tension: .25 },
-      { label: 'прогноз модели', data: F, borderColor: '#3d8bff', backgroundColor: '#3d8bff', borderDash: [6, 4], tension: .25 }] },
-    options: { maintainAspectRatio: false, parsing: false,
-      scales: { x: { type: 'linear', min: Math.floor(H[0].x / 3600000) * 3600000, ticks: { callback: lbl, stepSize: 3600000 * Math.max(1, Math.ceil((((F.at(-1) || H.at(-1)).x - H[0].x) / 3600000) / 10)) } }, y: { suggestedMin: 1.5, suggestedMax: 6, title: { display: true, text: 'балл' } } },
-      plugins: { tooltip: { callbacks: { title: it => lbl(it[0].parsed.x) } } } } });
+      { label: 'наблюдение', data: H, borderColor: '#e6e6e6', backgroundColor: '#e6e6e6', tension: .25, pointRadius: 1.5, pointHoverRadius: 5 },
+      { label: 'прогноз +30…120 мин', data: F, borderColor: '#3d8bff', backgroundColor: '#3d8bff', borderDash: [6, 4], tension: .25, pointRadius: 4 },
+      { label: 'прогноз на 3 недели (почасовой)', data: L, borderColor: '#a78bfa', backgroundColor: '#a78bfa', borderDash: [2, 3], borderWidth: 1.5, tension: .25, pointRadius: 0, pointHoverRadius: 4 }] },
+    options: { maintainAspectRatio: false, parsing: false, animation: false,
+      interaction: { mode: 'nearest', axis: 'x', intersect: false },
+      scales: { x: { type: 'linear', afterBuildTicks: hourTicks, ticks: { callback: lbl, maxRotation: 0, autoSkip: false } },
+                y: { suggestedMin: 1.5, suggestedMax: 6, title: { display: true, text: 'балл' } } },
+      plugins: { tooltip: { callbacks: { title: it => lbl(it[0].parsed.x) } },
+        zoom: { limits: { x: { min: lo - HOUR, max: hi + HOUR, minRange: 2 * HOUR } },
+                pan: { enabled: true, mode: 'x' },
+                zoom: { wheel: { enabled: true }, pinch: { enabled: true }, drag: { enabled: true, modifierKey: 'shift' }, mode: 'x',
+                        onZoomComplete: () => document.querySelectorAll('#fc-range button').forEach(b => b.classList.remove('on')) } } } } });
+  $('ch-fc').ondblclick = () => setFcRange(fcRange);
+  setFcRange(fcRange);
   $('fc-foot').innerHTML = fc.length
     ? `Прогноз сделан по срезу ${local(fc[0].made_at)} по ${fc[0].units} активным (участок, направление) этой улицы; участки, которые в обучающем периоде всегда были свободны, моделью не прогнозируются (считаются свободными). <a onclick='showOnMap(${d.info.lat},${d.info.lon})'>показать на карте</a>`
     : 'Для этой улицы прогноза пока нет (модель ещё не обучена или улица не попала в активные участки).';
+  $('fc-foot').innerHTML += L.length ? ' Прогноз на 3 недели — «типичная неделя» по истории улицы (свежие недели весят больше, праздники РК = воскресенье); он не знает о разовых событиях, кроме перекрытий ниже.' : '';
+  $('fc-cl').innerHTML = (d.closures || []).length ? closureTable(d.closures, false) : '<span class="muted">Объявленных перекрытий нет.</span>';
+}
+
+// ---------------------------------------------------------------- CHECK (forecast vs reality, 2GIS)
+const leadTxt = d => d === 1 ? '1 день' : d < 5 ? `${d} дня` : `${d} дней`;
+async function loadCheck() {
+  const ev = await api('/api/eval');
+  const runs = ev.runs, bf = runs.filter(r => r.backfill).length;
+  $('ev-note').innerHTML = `<div class="note">Прогнозов на 3 недели: <b>${runs.length}</b>${bf ? ` (из них ${bf} рассчитаны задним числом по данным, которые были на тот день)` : ''}.
+    Сравнение возможно только для прошедших дней, поэтому дальние строки появятся через 1–3 недели.
+    MAE — средняя ошибка в баллах (1.5…9.5), F1 — насколько хорошо угаданы часы с пробкой (балл ≥ 5.5).</div>`;
+  const cls = (a, b) => a == null || b == null ? '' : a < b ? 'better' : 'worse';
+  const clsHi = (a, b) => a == null || b == null ? '' : a > b ? 'better' : 'worse';
+  $('ev-long').querySelector('tbody').innerHTML = ev.long_by_lead.map(r => `<tr><td>${leadTxt(r.lead)}</td>
+    <td class="n ${cls(r.mae, r.mae_base)}">${fmt(r.mae, 3)}</td><td class="n">${fmt(r.mae_base, 3)}</td>
+    <td class="n ${clsHi(r.f1, r.f1_base)}">${fmt(r.f1, 3)}</td><td class="n">${fmt(r.f1_base, 3)}</td><td class="n">${r.days}</td></tr>`).join('')
+    || '<tr><td colspan="6" class="muted">Ещё нет прошедших дней с прогнозом.</td></tr>';
+  chart('ch-ev-long', { type: 'line', data: { labels: ev.long_by_lead.map(r => r.lead), datasets: [
+      { label: 'прогноз', data: ev.long_by_lead.map(r => r.mae), borderColor: '#a78bfa' },
+      { label: '«как неделю назад»', data: ev.long_by_lead.map(r => r.mae_base), borderColor: '#6b7280' }] },
+    options: { maintainAspectRatio: false, scales: { x: { title: { display: true, text: 'дней вперёд' } }, y: { beginAtZero: true, title: { display: true, text: 'MAE, балл' } } } } });
+  $('ev-short').querySelector('tbody').innerHTML = ev.short_by_h.map(r => `<tr><td>+${30 * r.h} мин</td>
+    <td class="n ${cls(r.mae, r.mae_base)}">${fmt(r.mae, 3)}</td><td class="n">${fmt(r.mae_base, 3)}</td>
+    <td class="n ${clsHi(r.f1, r.f1_base)}">${fmt(r.f1, 3)}</td><td class="n">${fmt(r.f1_base, 3)}</td><td class="n">${r.days}</td></tr>`).join('')
+    || '<tr><td colspan="6" class="muted">Появится после первой ночной сверки.</td></tr>';
+  const days = [...new Set(ev.short_daily.map(r => r.target_date))];
+  const hs = [...new Set(ev.short_daily.map(r => r.h))];
+  chart('ch-ev-short', { type: 'line', data: { labels: days, datasets: hs.flatMap((h, i) => [
+      { label: `+${30 * h} мин`, data: days.map(d => (ev.short_daily.find(r => r.target_date === d && r.h === h) || {}).mae), borderColor: ['#3d8bff', '#5fd17a', '#f0c828'][i % 3] },
+      { label: `«как сейчас» +${30 * h}`, data: days.map(d => (ev.short_daily.find(r => r.target_date === d && r.h === h) || {}).mae_base), borderColor: ['#3d8bff', '#5fd17a', '#f0c828'][i % 3], borderDash: [4, 4] }]) },
+    options: { maintainAspectRatio: false, scales: { y: { beginAtZero: true, title: { display: true, text: 'MAE по дням' } } } } });
+  if (!$('cmp-streets').options.length) {
+    const hot = await api('/api/hotspots?limit=100');
+    $('cmp-streets').innerHTML = hot.map(r => `<option value="${esc(r.name)}">`).join('');
+    if (!$('cmp-street').value && hot.length) $('cmp-street').value = hot[0].name;
+  }
+  if (!$('cmp-at').value) $('cmp-at').value = toLocalInput(new Date(Math.floor(Date.now() / HOUR) * HOUR));
+  loadManual();
+}
+let gisLevel = null;
+document.querySelectorAll('#gis-lv button').forEach(b => b.onclick = () => {
+  gisLevel = +b.dataset.l;
+  document.querySelectorAll('#gis-lv button').forEach(x => x.classList.toggle('on', x === b));
+});
+$('cmp-now').onclick = () => { $('cmp-at').value = toLocalInput(new Date(Math.floor(Date.now() / HOUR) * HOUR)); doCompare(); };
+$('cmp-go').onclick = () => doCompare();
+async function doCompare() {
+  const street = $('cmp-street').value.trim(), at = fromLocalInput($('cmp-at').value);
+  if (!street || !at) return;
+  $('cmp-out').textContent = 'загрузка…';
+  let d;
+  try { d = await api(`/api/compare?street=${encodeURIComponent(street)}&at=${at.toISOString()}`); }
+  catch (e) { $('cmp-out').textContent = 'нет такой улицы или данных'; return; }
+  const o = d.observed;
+  $('cmp-out').innerHTML = `<div class="kv" style="margin-bottom:8px"><span>час: <b>${local(d.hour)}</b></span>
+      <span>Яндекс (факт): ${o.score != null ? `${lvl(o.level)} <b>${fmt(o.score)}</b> (${o.slots} среза, ${o.units} участков)` : '<b>ещё нет / не было данных</b>'}</span>
+      ${d.closures.length ? `<span>⛔ перекрытия: <b>${d.closures.map(c => esc(c.street)).join(', ')}</b></span>` : ''}</div>
+    <table><thead><tr><th>Прогноз</th><th>Сделан</th><th class="n">Балл</th><th>Цвет</th><th class="n">Ошибка</th></tr></thead><tbody>
+    ${d.short.map(r => `<tr><td>+${30 * r.h} мин</td><td>${local(r.made_at)}</td><td class="n">${fmt(r.score)}</td><td>${lvl(r.level)}</td>
+      <td class="n">${o.score != null ? fmt(r.score - o.score) : '—'}</td></tr>`).join('')}
+    ${d.long.map(r => `<tr><td>на 3 недели · за ${fmt(r.days_ahead, 1)} дн.</td><td>${r.made_on}${r.backfill ? ' <span class="muted">(задним числом)</span>' : ''}</td>
+      <td class="n">${fmt(r.score)}</td><td>${lvl(r.level)}</td><td class="n">${o.score != null ? fmt(r.score - o.score) : '—'}</td></tr>`).join('')}
+    ${!d.short.length && !d.long.length ? '<tr><td colspan="5" class="muted">Прогнозов на этот час нет.</td></tr>' : ''}</tbody></table>`;
+}
+$('gis-save').onclick = async () => {
+  const street = $('cmp-street').value.trim(), at = fromLocalInput($('cmp-at').value);
+  if (!street || !at || gisLevel == null) { $('gis-msg').textContent = 'выберите улицу, час и цвет'; return; }
+  const r = await fetch('/api/manual_checks', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ street, at: at.toISOString(), gis_level: gisLevel, note: $('gis-note').value || null }) });
+  $('gis-msg').textContent = r.ok ? 'сохранено' : 'ошибка: ' + r.status;
+  if (r.ok) { $('gis-note').value = ''; loadManual(); }
+};
+async function loadManual() {
+  const d = await api('/api/manual_checks');
+  const a = d.agreement, ag = (t, x) => x ? `<span>${t}: <b>${fmt(x.same * 100, 0)}%</b> совпадение цвета, <b>${fmt(x.within_1 * 100, 0)}%</b> ±1 уровень (n=${x.n})</span>` : '';
+  $('mc-agree').innerHTML = (ag('Яндекс vs 2GIS', a.yandex_vs_2gis) + ag('прогноз 30–120 мин vs 2GIS', a.short_vs_2gis) + ag('прогноз на недели vs 2GIS', a.long_vs_2gis))
+    || '<span>Проверок пока нет.</span>';
+  $('mc').querySelector('tbody').innerHTML = d.items.map(r => `<tr><td>${local(r.at)}</td><td>${esc(r.street)}</td><td>${lvl(r.gis_level)}</td>
+    <td>${lvl(r.yandex)} ${r.yandex_score != null ? fmt(r.yandex_score) : ''}</td>
+    <td>${r.short ? `${lvl(r.short.level)} ${fmt(r.short.score)} <span class="muted">+${30 * r.short.h}м</span>` : '—'}</td>
+    <td>${r.long ? `${lvl(r.long.level)} ${fmt(r.long.score)} <span class="muted">за ${fmt(r.long.days_ahead, 1)} дн.</span>` : '—'}</td>
+    <td>${esc(r.note)}</td><td><a onclick="delManual(${r.id})">удалить</a></td></tr>`).join('');
+}
+async function delManual(id) { await fetch(`/api/manual_checks/${id}`, { method: 'DELETE' }); loadManual(); }
+
+// ---------------------------------------------------------------- CLOSURES
+const dRu = d => d ? new Date(d + 'T00:00:00').toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' }) : '?';
+function closureTable(items, actions = true) {
+  return `<table><thead><tr><th>Даты</th><th>Часы</th><th>Участок</th><th>Тип</th><th class="n">Увер.</th>${actions ? '<th>Статус</th><th>Текст</th><th></th>' : ''}</tr></thead><tbody>` +
+    items.map(c => `<tr class="${c.active ? 'act' : ''}"><td>${dRu(c.starts_on)}${c.ends_on && c.ends_on !== c.starts_on ? '–' + dRu(c.ends_on) : ''}</td>
+      <td>${c.time_from ? c.time_from.slice(0, 5) + '–' + c.time_to.slice(0, 5) : 'весь день'}</td>
+      <td><b>${esc(c.street)}</b>${c.from_street ? `<br><span class="muted">${c.to_street ? 'от ' + esc(c.from_street) + ' до ' + esc(c.to_street) : 'у ' + esc(c.from_street)}</span>` : ''}</td>
+      <td>${c.kind === 'full' ? 'полное' : 'частичное'}</td><td class="n">${fmt(c.confidence, 2)}</td>
+      ${actions ? `<td>${c.status === 'confirmed' ? '✅ подтв.' : c.status === 'rejected' ? '❌ откл.' : c.routing ? 'авто · в маршрутах' : 'авто'}${c.active ? '<br><b>действует</b>' : ''}</td>
+      <td style="max-width:420px;font-size:12px" class="muted">${esc(c.snippet)} ${c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener">пост</a>` : ''}</td>
+      <td style="white-space:nowrap"><a onclick="setClosure(${c.id},'confirmed')">подтвердить</a><br><a onclick="setClosure(${c.id},'rejected')">отклонить</a>${c.status !== 'auto' ? `<br><a onclick="setClosure(${c.id},'auto')">сбросить</a>` : ''}</td>` : ''}</tr>`).join('') + '</tbody></table>';
+}
+async function loadClosures() {
+  const d = await api('/api/closures?days=60');
+  $('cl-min').textContent = d.routing_min_confidence;
+  $('cl-meta').textContent = d.fetched && d.fetched.t ? `прочитано постов: ${d.fetched.posts}, последнее чтение канала ${local(d.fetched.t)}` : 'канал ещё не читался';
+  $('cl').innerHTML = d.items.length ? closureTable(d.items) : '<span class="muted">Перекрытий не найдено.</span>';
+}
+async function setClosure(id, status) {
+  await fetch(`/api/closures/${id}/status?status=${status}`, { method: 'POST' });
+  loadClosures();
+  if (pts.length === 2) drawRoute();
 }
 
 // ---------------------------------------------------------------- MODELS

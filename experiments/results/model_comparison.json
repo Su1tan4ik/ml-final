@@ -1,0 +1,547 @@
+{
+  "data": {
+    "rows": 231575,
+    "train_rows": 186359,
+    "test_rows": 45216,
+    "segments": {
+      "active": 410,
+      "total": 594
+    },
+    "train": "2026-04-05 → 2026-05-07",
+    "test": "2026-05-07 → 2026-06-12",
+    "test_snapshots": 155,
+    "features": 25
+  },
+  "regression": {
+    "Naive (last value)": {
+      "R2": 0.7066,
+      "MAE": 0.0765,
+      "RMSE": 0.1715,
+      "fit_s": 0.0
+    },
+    "Time profile (slot_hist_mean)": {
+      "R2": 0.7277,
+      "MAE": 0.0776,
+      "RMSE": 0.1652,
+      "fit_s": 0.0
+    },
+    "Ridge": {
+      "R2": 0.7406,
+      "MAE": 0.0834,
+      "RMSE": 0.1612,
+      "fit_s": 0.0
+    },
+    "RandomForest": {
+      "R2": 0.774,
+      "MAE": 0.0734,
+      "RMSE": 0.1505,
+      "fit_s": 12.7
+    },
+    "XGBoost": {
+      "R2": 0.7727,
+      "MAE": 0.0729,
+      "RMSE": 0.1509,
+      "fit_s": 0.8
+    },
+    "LightGBM": {
+      "R2": 0.7733,
+      "MAE": 0.073,
+      "RMSE": 0.1507,
+      "fit_s": 2.0
+    },
+    "CatBoost": {
+      "R2": 0.7742,
+      "MAE": 0.0731,
+      "RMSE": 0.1504,
+      "fit_s": 1.3
+    }
+  },
+  "classification": {
+    "Naive (congested now)": {
+      "F1": 0.6905,
+      "precision": 0.728,
+      "recall": 0.6567,
+      "ROC_AUC": 0.9433,
+      "PR_AUC": 0.749,
+      "threshold": null,
+      "fit_s": 0.0
+    },
+    "Logistic": {
+      "F1": 0.6942,
+      "precision": 0.6589,
+      "recall": 0.7335,
+      "ROC_AUC": 0.9535,
+      "PR_AUC": 0.7747,
+      "threshold": 0.3,
+      "fit_s": 0.2
+    },
+    "RandomForest": {
+      "F1": 0.7253,
+      "precision": 0.6923,
+      "recall": 0.7617,
+      "ROC_AUC": 0.9643,
+      "PR_AUC": 0.8231,
+      "threshold": 0.3,
+      "fit_s": 5.6
+    },
+    "XGBoost": {
+      "F1": 0.7305,
+      "precision": 0.7395,
+      "recall": 0.7218,
+      "ROC_AUC": 0.9654,
+      "PR_AUC": 0.8217,
+      "threshold": 0.375,
+      "fit_s": 1.2
+    },
+    "LightGBM": {
+      "F1": 0.7283,
+      "precision": 0.7229,
+      "recall": 0.7337,
+      "ROC_AUC": 0.9655,
+      "PR_AUC": 0.822,
+      "threshold": 0.35,
+      "fit_s": 3.7
+    },
+    "CatBoost": {
+      "F1": 0.7337,
+      "precision": 0.7722,
+      "recall": 0.6988,
+      "ROC_AUC": 0.9639,
+      "PR_AUC": 0.8197,
+      "threshold": 0.425,
+      "fit_s": 2.9
+    }
+  },
+  "importance": {
+    "table": {
+      "lag_1": {
+        "gain": 0.3647,
+        "weight": 0.1026,
+        "shap": 0.3312000036239624,
+        "gain_rank": 1,
+        "weight_rank": 2,
+        "shap_rank": 1
+      },
+      "slot_hist_mean": {
+        "gain": 0.2678,
+        "weight": 0.1116,
+        "shap": 0.25380000472068787,
+        "gain_rank": 2,
+        "weight_rank": 1,
+        "shap_rank": 2
+      },
+      "rolling_mean_6": {
+        "gain": 0.136,
+        "weight": 0.1,
+        "shap": 0.15070000290870667,
+        "gain_rank": 3,
+        "weight_rank": 3,
+        "shap_rank": 3
+      },
+      "lag_2": {
+        "gain": 0.0164,
+        "weight": 0.0758,
+        "shap": 0.05420000106096268,
+        "gain_rank": 5,
+        "weight_rank": 5,
+        "shap_rank": 4
+      },
+      "hour_cos": {
+        "gain": 0.0132,
+        "weight": 0.0308,
+        "shap": 0.031099999323487282,
+        "gain_rank": 10,
+        "weight_rank": 16,
+        "shap_rank": 5
+      },
+      "day_of_week": {
+        "gain": 0.0137,
+        "weight": 0.0394,
+        "shap": 0.029200000688433647,
+        "gain_rank": 9,
+        "weight_rank": 11,
+        "shap_rank": 6
+      },
+      "hour_sin": {
+        "gain": 0.0138,
+        "weight": 0.0375,
+        "shap": 0.021199999377131462,
+        "gain_rank": 8,
+        "weight_rank": 12,
+        "shap_rank": 7
+      },
+      "weather_humidity": {
+        "gain": 0.0088,
+        "weight": 0.0501,
+        "shap": 0.01640000008046627,
+        "gain_rank": 19,
+        "weight_rank": 8,
+        "shap_rank": 8
+      },
+      "weather_temp_c": {
+        "gain": 0.0091,
+        "weight": 0.0642,
+        "shap": 0.014299999922513962,
+        "gain_rank": 18,
+        "weight_rank": 6,
+        "shap_rank": 9
+      },
+      "lat": {
+        "gain": 0.0115,
+        "weight": 0.0524,
+        "shap": 0.013700000010430813,
+        "gain_rank": 11,
+        "weight_rank": 7,
+        "shap_rank": 10
+      },
+      "dist_from_center": {
+        "gain": 0.008,
+        "weight": 0.0439,
+        "shap": 0.010700000450015068,
+        "gain_rank": 21,
+        "weight_rank": 9,
+        "shap_rank": 11
+      },
+      "is_rush_hour": {
+        "gain": 0.0167,
+        "weight": 0.0106,
+        "shap": 0.010599999688565731,
+        "gain_rank": 4,
+        "weight_rank": 18,
+        "shap_rank": 12
+      },
+      "hour": {
+        "gain": 0.01,
+        "weight": 0.0325,
+        "shap": 0.00989999994635582,
+        "gain_rank": 16,
+        "weight_rank": 15,
+        "shap_rank": 13
+      },
+      "rolling_std_6": {
+        "gain": 0.0086,
+        "weight": 0.0882,
+        "shap": 0.009100000374019146,
+        "gain_rank": 20,
+        "weight_rank": 4,
+        "shap_rank": 14
+      },
+      "lon": {
+        "gain": 0.011,
+        "weight": 0.0433,
+        "shap": 0.008100000210106373,
+        "gain_rank": 13,
+        "weight_rank": 10,
+        "shap_rank": 15
+      },
+      "is_night": {
+        "gain": 0.0149,
+        "weight": 0.0043,
+        "shap": 0.007600000128149986,
+        "gain_rank": 6,
+        "weight_rank": 20,
+        "shap_rank": 16
+      },
+      "street_encoded": {
+        "gain": 0.0092,
+        "weight": 0.0348,
+        "shap": 0.007499999832361937,
+        "gain_rank": 17,
+        "weight_rank": 14,
+        "shap_rank": 17
+      },
+      "weather_wind_ms": {
+        "gain": 0.0077,
+        "weight": 0.0364,
+        "shap": 0.006200000178068876,
+        "gain_rank": 22,
+        "weight_rank": 13,
+        "shap_rank": 18
+      },
+      "diff_2": {
+        "gain": 0.0114,
+        "weight": 0.0278,
+        "shap": 0.005400000140070915,
+        "gain_rank": 12,
+        "weight_rank": 17,
+        "shap_rank": 19
+      },
+      "weather_precip_1h": {
+        "gain": 0.0107,
+        "weight": 0.0036,
+        "shap": 0.004100000020116568,
+        "gain_rank": 15,
+        "weight_rank": 21,
+        "shap_rank": 20
+      },
+      "is_weekend": {
+        "gain": 0.014,
+        "weight": 0.0031,
+        "shap": 0.003000000026077032,
+        "gain_rank": 7,
+        "weight_rank": 22,
+        "shap_rank": 21
+      },
+      "weather_severity": {
+        "gain": 0.0062,
+        "weight": 0.0045,
+        "shap": 0.0015999999595806003,
+        "gain_rank": 23,
+        "weight_rank": 19,
+        "shap_rank": 22
+      },
+      "is_major_street": {
+        "gain": 0.0056,
+        "weight": 0.002,
+        "shap": 0.0003000000142492354,
+        "gain_rank": 24,
+        "weight_rank": 23,
+        "shap_rank": 23
+      },
+      "rain_x_rush": {
+        "gain": 0.011,
+        "weight": 0.0004,
+        "shap": 0.0003000000142492354,
+        "gain_rank": 14,
+        "weight_rank": 24,
+        "shap_rank": 24
+      },
+      "is_low_visibility": {
+        "gain": 0.0,
+        "weight": 0.0,
+        "shap": 0.0,
+        "gain_rank": 25,
+        "weight_rank": 25,
+        "shap_rank": 25
+      }
+    },
+    "top5": {
+      "gain": [
+        "lag_1",
+        "slot_hist_mean",
+        "rolling_mean_6",
+        "is_rush_hour",
+        "lag_2"
+      ],
+      "weight": [
+        "slot_hist_mean",
+        "lag_1",
+        "rolling_mean_6",
+        "rolling_std_6",
+        "lag_2"
+      ],
+      "shap": [
+        "lag_1",
+        "slot_hist_mean",
+        "rolling_mean_6",
+        "lag_2",
+        "hour_cos"
+      ]
+    },
+    "spearman": {
+      "gain": {
+        "gain": 1.0,
+        "weight": 0.372,
+        "shap": 0.638
+      },
+      "weight": {
+        "gain": 0.372,
+        "weight": 1.0,
+        "shap": 0.836
+      },
+      "shap": {
+        "gain": 0.638,
+        "weight": 0.836,
+        "shap": 1.0
+      }
+    }
+  },
+  "time_cv": {
+    "folds": [
+      {
+        "fold": 1,
+        "train_rows": 18409,
+        "test_rows": 18848,
+        "test_from": "2026-04-11 11:53",
+        "test_to": "2026-04-17 17:02",
+        "naive_MAE": 0.0493,
+        "naive_R2": 0.5884,
+        "profile_MAE": 0.0511,
+        "profile_R2": 0.5787,
+        "XGBoost_MAE": 0.0523,
+        "XGBoost_R2": 0.6081,
+        "LightGBM_MAE": 0.051,
+        "LightGBM_R2": 0.6024
+      },
+      {
+        "fold": 2,
+        "train_rows": 37257,
+        "test_rows": 48547,
+        "test_from": "2026-04-17 17:26",
+        "test_to": "2026-04-23 07:51",
+        "naive_MAE": 0.0762,
+        "naive_R2": 0.6753,
+        "profile_MAE": 0.0851,
+        "profile_R2": 0.6291,
+        "XGBoost_MAE": 0.0888,
+        "XGBoost_R2": 0.6911,
+        "LightGBM_MAE": 0.0848,
+        "LightGBM_R2": 0.7003
+      },
+      {
+        "fold": 3,
+        "train_rows": 85804,
+        "test_rows": 48496,
+        "test_from": "2026-04-23 09:13",
+        "test_to": "2026-04-29 15:12",
+        "naive_MAE": 0.079,
+        "naive_R2": 0.6883,
+        "profile_MAE": 0.0823,
+        "profile_R2": 0.7039,
+        "XGBoost_MAE": 0.0792,
+        "XGBoost_R2": 0.751,
+        "LightGBM_MAE": 0.0788,
+        "LightGBM_R2": 0.7528
+      },
+      {
+        "fold": 4,
+        "train_rows": 134300,
+        "test_rows": 48591,
+        "test_from": "2026-04-29 17:07",
+        "test_to": "2026-05-06 14:08",
+        "naive_MAE": 0.0782,
+        "naive_R2": 0.6963,
+        "profile_MAE": 0.0805,
+        "profile_R2": 0.7133,
+        "XGBoost_MAE": 0.0753,
+        "XGBoost_R2": 0.7641,
+        "LightGBM_MAE": 0.0754,
+        "LightGBM_R2": 0.7641
+      },
+      {
+        "fold": 5,
+        "train_rows": 182891,
+        "test_rows": 48684,
+        "test_from": "2026-05-06 15:51",
+        "test_to": "2026-06-12 21:02",
+        "naive_MAE": 0.0764,
+        "naive_R2": 0.7042,
+        "profile_MAE": 0.0771,
+        "profile_R2": 0.7275,
+        "XGBoost_MAE": 0.0723,
+        "XGBoost_R2": 0.7725,
+        "LightGBM_MAE": 0.0726,
+        "LightGBM_R2": 0.7725
+      }
+    ],
+    "summary": {
+      "naive_MAE": {
+        "mean": 0.0718,
+        "std": 0.0126
+      },
+      "naive_R2": {
+        "mean": 0.6705,
+        "std": 0.0471
+      },
+      "profile_MAE": {
+        "mean": 0.0752,
+        "std": 0.0138
+      },
+      "profile_R2": {
+        "mean": 0.6705,
+        "std": 0.0639
+      },
+      "XGBoost_MAE": {
+        "mean": 0.0736,
+        "std": 0.0134
+      },
+      "XGBoost_R2": {
+        "mean": 0.7174,
+        "std": 0.0689
+      },
+      "LightGBM_MAE": {
+        "mean": 0.0725,
+        "std": 0.0129
+      },
+      "LightGBM_R2": {
+        "mean": 0.7184,
+        "std": 0.0707
+      }
+    }
+  },
+  "bootstrap": {
+    "MAE_model": {
+      "point": 0.0729,
+      "ci95": [
+        0.0702,
+        0.0757
+      ]
+    },
+    "MAE_naive": {
+      "point": 0.0765,
+      "ci95": [
+        0.0733,
+        0.0797
+      ]
+    },
+    "R2_model": {
+      "point": 0.7727,
+      "ci95": [
+        0.762,
+        0.7829
+      ]
+    },
+    "R2_naive": {
+      "point": 0.7066,
+      "ci95": [
+        0.6906,
+        0.7226
+      ]
+    },
+    "F1_model": {
+      "point": 0.7305,
+      "ci95": [
+        0.7165,
+        0.7428
+      ]
+    },
+    "F1_naive": {
+      "point": 0.6905,
+      "ci95": [
+        0.6748,
+        0.7048
+      ]
+    },
+    "dMAE (naive - model)": {
+      "point": 0.0036,
+      "ci95": [
+        0.0016,
+        0.0056
+      ],
+      "p_one_sided": 0.0005
+    },
+    "dR2 (model - naive)": {
+      "point": 0.0662,
+      "ci95": [
+        0.0529,
+        0.0793
+      ],
+      "p_one_sided": 0.0
+    },
+    "dF1 (model - naive)": {
+      "point": 0.04,
+      "ci95": [
+        0.0292,
+        0.0513
+      ],
+      "p_one_sided": 0.0
+    },
+    "wilcoxon_snapshot_MAE": {
+      "snapshots": 155,
+      "model_better_share": 0.619,
+      "statistic": 7900.0,
+      "p_value": 0.0004599995189536281
+    }
+  },
+  "runtime_s": 47.6
+}

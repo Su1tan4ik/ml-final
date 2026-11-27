@@ -1,5 +1,6 @@
 *
 !requirements-v2.txt
 !scraper/config.py
+!db/schema_003.sql
 !scripts/v2/
 scripts/v2/__pycache__

@@ -26,7 +26,7 @@ from features_v2 import FREE, SLOT_HIST_DAYS, _slot_hist, build_rows, extend, lo
 
 MODELS = ROOT / "models_v2"
 HISTORY_DAYS = 8          # week_ago and slot_hist_mean (SLOT_HIST_DAYS) need 7 days + horizon
-FORECAST_KEEP_DAYS = 14
+FORECAST_KEEP_DAYS = 28    # live forecasts kept for the nightly evaluation (forecast_long.py) and /api/compare
 
 
 def choose(report: dict | None, h: int) -> tuple[bool, bool]:
