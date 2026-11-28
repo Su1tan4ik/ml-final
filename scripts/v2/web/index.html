@@ -101,11 +101,27 @@
     <div style="margin-top:6px">Показать: <select id="h"><option value="0">сейчас</option></select></div>
     <div style="margin-top:6px">или на дату: <input type="datetime-local" id="at" step="3600"> <button id="at-clear" title="вернуться к «сейчас»">×</button></div>
     <div class="muted" style="font-size:12px;margin-top:2px">будущее — прогноз на 3 недели (типичная неделя), прошлое — что было</div>
+    <div id="cmp-row" style="margin-top:6px;display:none">
+      для прошедшего часа: <select id="at-src">
+        <option value="obs">факт — что показывал Яндекс</option>
+        <option value="h1">наш прогноз, сделанный за 30 мин</option>
+        <option value="h2">наш прогноз, сделанный за 1 ч</option>
+        <option value="h4">наш прогноз, сделанный за 2 ч</option>
+        <option value="long">наш прогноз на 3 недели (сделан в прошлые дни)</option>
+      </select>
+      <label id="err-row" style="display:block;margin-top:4px"><input type="checkbox" id="at-err"> показать ошибку прогноза (прогноз − факт)</label>
+    </div>
     <label style="display:block;margin-top:6px"><input type="checkbox" id="show-cl" checked> перекрытия <span class="sw" style="background:#ff3df5"></span><span id="cl-count" class="muted"></span></label>
-    <div class="legend" style="margin-top:6px">
+    <div class="legend" id="legend-score" style="margin-top:6px">
       <span style="background:var(--g)"></span>свободно <span style="background:var(--y)"></span>
       <span style="background:var(--o)"></span><span style="background:var(--r)"></span>
       <span style="background:var(--dr)"></span>пробка
+    </div>
+    <div class="legend" id="legend-err" style="margin-top:6px;display:none;line-height:1.7">
+      <span style="background:#1d4ed8"></span><span style="background:#60a5fa"></span>на деле хуже прогноза<br>
+      <span style="background:#3cb44b"></span>прогноз точный (±1 балл)<br>
+      <span style="background:#d8b4fe"></span><span style="background:#9333ea"></span>прогноз хуже, чем было<br>
+      <span style="background:#555"></span>нет факта на этот участок
     </div>
     <div style="margin-top:8px;padding-top:8px;border-top:1px solid #333">
       <button id="route-btn">Маршрут A → B</button> <button id="reset">сброс</button>
@@ -338,6 +354,17 @@ const map = new maplibregl.Map({
     layers: [{ id: 'base', type: 'raster', source: 'base' }] }
 });
 const scoreColor = ['step', ['get', 'score'], '#3cb44b', 2.5, '#f0c828', 4.5, '#f0821e', 6.5, '#dc2828', 8.5, '#780000'];
+// error = forecast - observed: blue = it was worse than forecast, purple = forecast was too pessimistic
+const errColor = ['case', ['==', ['typeof', ['get', 'err']], 'number'],
+  ['step', ['get', 'err'], '#1d4ed8', -2, '#60a5fa', -1, '#3cb44b', 1, '#d8b4fe', 2, '#9333ea'], '#555555'];
+const SRC = () => $('at-src').value;
+const isPast = d => d && d.getTime() <= Date.now();
+function applyColors() {
+  const err = !!(TRAFFIC && TRAFFIC.summary) && $('at-err').checked;
+  map.setPaintProperty('traffic', 'line-color', err ? errColor : scoreColor);
+  $('legend-score').style.display = err ? 'none' : '';
+  $('legend-err').style.display = err ? '' : 'none';
+}
 let pts = [], markers = [], routeMode = false, TRAFFIC = null;
 const H = () => +$('h').value;
 const AT = () => fromLocalInput($('at').value);            // null = use the horizon select
@@ -372,6 +399,8 @@ map.on('load', async () => {
   $('at').min = toLocalInput(new Date(now.getTime() - 14 * 86400000));
   $('at').max = toLocalInput(new Date(now.getTime() + 21 * 86400000));
   $('at').onchange = () => { loadTraffic(); if (pts.length === 2) drawRoute(); };
+  $('at-src').onchange = () => loadTraffic();
+  $('at-err').onchange = applyColors;
   $('at-clear').onclick = () => { $('at').value = ''; loadTraffic(); if (pts.length === 2) drawRoute(); };
   $('show-cl').onchange = () => map.setLayoutProperty('closures', 'visibility', $('show-cl').checked ? 'visible' : 'none');
   loadTraffic();
@@ -379,17 +408,41 @@ map.on('load', async () => {
   map.on('mouseleave', 'traffic', () => map.getCanvas().style.cursor = '');
 });
 
+function compareText(fc) {
+  const s = fc.source, m = fc.summary || {};
+  const what = s.kind === 'short_forecast'
+    ? `прогноз на ${local(fc.ts)}, сделанный в ${hm(s.made_at)} (за ${30 * s.h} мин; на карте тогда был он)`
+    : `прогноз на 3 недели на ${local(fc.ts)}, расчёт от ${s.made_on} (за ${fmt(s.days_ahead, 1)} дн.${s.backfill ? ', пересчитан задним числом' : ''})`;
+  if (!fc.features.length) return `${what}<br>— такого прогноза в базе нет`;
+  if (!m.n) return `${what} · ${int(fc.features.length)} участков<br>— факта на этот час нет`;
+  const pct = x => x == null ? '—' : `${fmt(100 * x, 0)}%`;
+  return `${what}<br>сравнение с фактом по ${int(m.n)} участкам: средняя ошибка <b>${fmt(m.mae, 2)}</b> балла` +
+    ` (${m.bias >= 0 ? '+' : ''}${fmt(m.bias, 2)} в среднем), цвет совпал на <b>${pct(m.same_level)}</b>` +
+    `<br>красных участков: в прогнозе ${pct(m.red_forecast)}, на деле ${pct(m.red_observed)}`;
+}
+
 async function loadTraffic() {
   $('slot').textContent = 'загрузка…';
   const at = AT();
   $('h').disabled = !!at;
+  const past = isPast(at);
+  $('cmp-row').style.display = past ? '' : 'none';
+  const cmp = past && SRC() !== 'obs';
+  $('err-row').style.display = cmp ? 'block' : 'none';
   let fc;
-  try { fc = await api(at ? `/api/traffic?at=${at.toISOString()}` : `/api/traffic?h=${H()}`); }
-  catch (e) { $('slot').textContent = at ? 'на эту дату данных нет (прогноз — до 3 недель вперёд, история — по собранным срезам)' : 'ошибка загрузки'; return; }
+  try { fc = await api(at ? `/api/traffic?at=${at.toISOString()}` + (cmp ? `&src=${SRC()}` : '') : `/api/traffic?h=${H()}`); }
+  catch (e) {
+    if (cmp) { TRAFFIC = null; map.getSource('traffic').setData({ type: 'FeatureCollection', features: [] }); applyColors(); }
+    $('slot').textContent = cmp ? 'на этот час нет собранных данных'
+      : at ? 'на эту дату данных нет (прогноз — до 3 недель вперёд, история — по собранным срезам)' : 'ошибка загрузки';
+    return;
+  }
   TRAFFIC = fc;
   map.getSource('traffic').setData(fc);
+  applyColors();
   const src = fc.source;
-  $('slot').textContent = !fc.ts ? 'нет данных в БД'
+  $('slot').innerHTML = !fc.ts ? 'нет данных в БД'
+    : fc.summary ? compareText(fc)
     : src ? (src.kind === 'observed' ? `было: срез ${local(fc.ts)}` : `прогноз на ${local(fc.ts)} (типичная неделя, расчёт от ${src.made_on})`) + ` · ${int(fc.features.length)} участков`
     : `срез: ${local(fc.ts)}${H() ? ` · прогноз +${30 * H()} мин` : ''} · ${int(fc.features.length)} участков`;
   const when = at || new Date(new Date(fc.ts).getTime() + 30 * 60000 * (src ? 0 : H()));
@@ -427,7 +480,11 @@ map.on('click', async e => {
   const dirTxt = p.dir == 0 ? 'одностороннее / по оси' : 'одно из двух направлений';
   new maplibregl.Popup({ maxWidth: '280px' }).setLngLat(e.lngLat).setHTML(
     `<b>${esc(p.name || p.highway)}</b><br><span class="muted">${esc(p.highway)} · ${dirTxt}</span><br>` +
-    `балл <b style="color:${scoreCol(p.score)}">${p.score}</b>${AT() ? ` (${TRAFFIC.source.kind === 'observed' ? 'было' : 'прогноз'} на ${local(TRAFFIC.ts)})` : H() ? ` (прогноз +${30 * H()} мин)` : ''}` +
+    (TRAFFIC && TRAFFIC.summary
+      ? `прогноз <b style="color:${scoreCol(p.score)}">${p.score}</b> · факт ` +
+        (p.obs == null ? '<span class="muted">нет</span>' : `<b style="color:${scoreCol(p.obs)}">${p.obs}</b> · ошибка ${p.err > 0 ? '+' : ''}${p.err}`) +
+        ` <span class="muted">(${local(TRAFFIC.ts)})</span>`
+      : `балл <b style="color:${scoreCol(p.score)}">${p.score}</b>${AT() ? ` (${TRAFFIC.source.kind === 'observed' ? 'было' : 'прогноз'} на ${local(TRAFFIC.ts)})` : H() ? ` (прогноз +${30 * H()} мин)` : ''}`) +
     (p.name ? `<br><a onclick='openStreet(${JSON.stringify(p.name)})'>история и прогноз улицы →</a>` : '')).addTo(map);
 });
 

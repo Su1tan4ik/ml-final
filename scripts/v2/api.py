@@ -11,6 +11,9 @@ Endpoints:
                              roads under an active closure are avoided
   at=<datetime>              /api/traffic and /api/route: a future hour (3-week forecast, forecast_long)
                              or a past one (what was observed then)
+  at=<past>&src=h1|h2|h4|long  /api/traffic: the forecast that had been made for that past moment
+                             (30/60/120 min before, or the 3-week forecast from an earlier day), with the
+                             observed score and the error per segment + a city-wide summary
   GET /api/closures, POST /api/closures/{id}/status    road closures (closures.py)
   GET /api/eval              accuracy of stored forecasts vs what happened (forecast_long.py)
   GET /api/compare?street&at one street at one hour: observed vs every forecast made for it
@@ -115,9 +118,70 @@ def _at_source(cur, at: datetime):
             {"kind": "long_forecast", "ts": hour.isoformat(), "made_on": str(made_on)})
 
 
+LEVELS = "ARRAY[2.5, 4.5, 6.5, 8.5]::float8[]"   # colour boundaries, same as _level() and the map
+
+
+def _compare_map(cur, at: datetime, src: str) -> dict:
+    """A past moment for the whole city: the forecast that had been made for it next to what
+    Yandex showed then. src: h1/h2/h4 = short-term forecast made 30/60/120 min before (what the
+    map served: model or "as now", whichever won its last test); long = 3-week forecast from the
+    latest daily run made on an EARLIER day. Features carry score (forecast), obs and err."""
+    at = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+    cur.execute("SELECT max(ts) FROM traffic_obs WHERE ts <= %s AND ts > %s - interval '1 hour'", (at, at))
+    slot = cur.fetchone()[0]
+    if slot is None:
+        raise HTTPException(404, "no observation near this time")
+    if src == "long":
+        cur.execute("""SELECT made_on, made_at, start_ts, hours, coalesce(method, '') FROM forecast_long_run
+                       WHERE made_on < (%(t)s::timestamptz + """ + LOCAL + """)::date
+                         AND %(t)s::timestamptz >= start_ts AND %(t)s::timestamptz < start_ts + hours * interval '1 hour'
+                       ORDER BY made_on DESC LIMIT 1""", {"t": slot})
+        run = cur.fetchone()
+        if not run:
+            raise HTTPException(404, "no 3-week forecast made before this day")
+        made_on, made_at, start, hours, method = run
+        k = int((slot - start) // timedelta(hours=1)) + 1
+        fsql = f"SELECT edge_id, dir, score[{k}] / 100.0 AS score FROM forecast_long WHERE made_on = '{made_on}'"
+        desc = {"kind": "long_forecast", "made_on": str(made_on), "backfill": method.startswith("backfill"),
+                "days_ahead": round((slot - made_at).total_seconds() / 86400, 1)}
+    else:
+        h = int(src[1:])
+        made = slot - timedelta(minutes=30 * h)
+        fsql = (f"SELECT edge_id, dir, score FROM forecast "
+                f"WHERE made_at = '{made.isoformat()}' AND target_ts = '{slot.isoformat()}'")
+        desc = {"kind": "short_forecast", "h": h, "made_at": made.isoformat()}
+    desc["ts"] = slot.isoformat()
+    cur.execute(f"""
+        WITH f AS ({fsql}),
+             o AS (SELECT edge_id, dir, score FROM traffic_obs WHERE ts = %(slot)s),
+             j AS (SELECT f.edge_id, f.dir, f.score::float8 AS score, o.score::float8 AS obs
+                   FROM f LEFT JOIN o USING (edge_id, dir))
+        SELECT json_build_object('type','FeatureCollection','ts',%(ts)s::text,'h',0,'source',%(desc)s::json,
+          'summary', (SELECT json_build_object(
+                'n', count(*),
+                'mae', round(avg(abs(score - obs))::numeric, 3),
+                'bias', round(avg(score - obs)::numeric, 3),
+                'same_level', round(avg((width_bucket(score, {LEVELS}) = width_bucket(obs, {LEVELS}))::int)::numeric, 3),
+                'red_forecast', round(avg((score >= 6.5)::int)::numeric, 3),
+                'red_observed', round(avg((obs >= 6.5)::int)::numeric, 3))
+              FROM j WHERE obs IS NOT NULL),
+          'features', coalesce(json_agg(json_build_object(
+             'type','Feature',
+             'geometry', ST_AsGeoJSON(CASE WHEN j.dir = -1 THEN ST_Reverse(e.geom) ELSE e.geom END, 6)::json,
+             'properties', json_build_object('edge_id', e.edge_id, 'dir', j.dir,
+                           'score', round(j.score::numeric, 2), 'obs', round(j.obs::numeric, 2),
+                           'err', round((j.score - j.obs)::numeric, 2),
+                           'name', e.name, 'highway', e.highway))), '[]'::json))
+        FROM j JOIN road_edge e USING (edge_id)""", {"slot": slot, "ts": desc["ts"], "desc": json.dumps(desc)})
+    return cur.fetchone()[0]
+
+
 @app.get("/api/traffic")
-def traffic(ts: datetime | None = None, h: int = Query(0, ge=0, le=12), at: datetime | None = None):
+def traffic(ts: datetime | None = None, h: int = Query(0, ge=0, le=12), at: datetime | None = None,
+            src: str = Query("obs", pattern="^(obs|h1|h2|h4|long)$")):
     with connect() as c, c.cursor() as cur:
+        if at is not None and src != "obs":
+            return _compare_map(cur, at, src)
         if at is not None:
             src, desc = _at_source(cur, at)
             cur.execute("""
