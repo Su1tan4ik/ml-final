@@ -169,6 +169,32 @@ def naive_forecast(df: pd.DataFrame) -> np.ndarray:
     return df["cur"].fillna(df["slot_hist_mean"]).fillna(FREE).values
 
 
+# What the regressor is trained to predict (stored in models_v2/meta.json -> "target"):
+#   "absolute"       — the score itself (models trained before the residual change have no
+#                      "target" key and are treated as this)
+#   "residual_naive" — the CHANGE relative to the naive forecast: y - naive_forecast(X).
+#                      Traffic is highly persistent, so learning the deviation from "as now"
+#                      is easier; with early stopping the model shrinks to ~0 where it has
+#                      nothing to add, i.e. it falls back to the naive forecast by itself.
+TARGET_ABSOLUTE = "absolute"
+TARGET_RESIDUAL = "residual_naive"
+
+
+def target_base(df: pd.DataFrame, target: str) -> np.ndarray:
+    """What the model output is added to: naive forecast for residual models, 0 otherwise."""
+    if target == TARGET_RESIDUAL:
+        return naive_forecast(df).astype(np.float64)
+    if target == TARGET_ABSOLUTE:
+        return np.zeros(len(df))
+    raise ValueError(f"unknown model target {target!r}")
+
+
+def model_score(reg, df: pd.DataFrame, features: list[str], target: str) -> np.ndarray:
+    """Score forecast of a trained regressor — the ONE place where the model output is turned
+    into a score, shared by training (evaluation) and predict_v2 (serving)."""
+    return np.clip(target_base(df, target) + reg.predict(df[features]), FREE, 9.5)
+
+
 def extend(p: Panel, k: int) -> Panel:
     """Append k empty future slots. Live forecasting builds features at the last observed
     slot for targets up to k slots ahead; without the padding the target slot is outside

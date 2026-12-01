@@ -186,7 +186,9 @@ def main():
 
     out = {"made_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
            "data": {"from": lo.isoformat(), "to": hi.isoformat(), "slots_with_data": int(len(have))},
-           "model_horizon": h, "method": "XGBoost pred_contribs (TreeSHAP), mean |SHAP| per group",
+           "model_horizon": h, "model_target": meta.get("target", "absolute"),
+           "method": "XGBoost pred_contribs (TreeSHAP), mean |SHAP| per group"
+                     + (" — explains the change vs the naive forecast" if meta.get("target") == "residual_naive" else ""),
            "groups": GROUPS, "types": {k: {"icon": v[0], "title": v[1]} for k, v in TYPES.items()},
            "recommendations": recs}
     json.dump(out, open(MODELS / "recommendations.json", "w"), ensure_ascii=False, indent=1)

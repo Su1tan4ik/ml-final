@@ -6,6 +6,9 @@ Keeps FORECAST_KEEP_DAYS of history (for later evaluation of live forecasts).
 Per horizon the model is served only if it beat the naive "as now" forecast on the test
 period of its last training (report.json); otherwise the naive forecast is written.
 What was served goes to models_v2/serving.json (and /api/report).
+The regressor's output is turned into a score by features_v2.model_score according to
+meta.json "target" (residual models add their output to the naive forecast; models trained
+before that change have no "target" and are read as absolute scores).
 
     venv/bin/python scripts/v2/predict_v2.py            # origin = latest scraped slot
 """
@@ -22,7 +25,8 @@ import xgboost as xgb
 
 from common import ROOT
 from db import connect
-from features_v2 import FREE, SLOT_HIST_DAYS, _slot_hist, build_rows, extend, load_matrix, naive_forecast
+from features_v2 import (FREE, SLOT_HIST_DAYS, TARGET_ABSOLUTE, _slot_hist, build_rows, extend, load_matrix,
+                         model_score, naive_forecast)
 
 MODELS = ROOT / "models_v2"
 HISTORY_DAYS = 8          # week_ago and slot_hist_mean (SLOT_HIST_DAYS) need 7 days + horizon
@@ -52,6 +56,7 @@ def main():
     rep_f = MODELS / "report.json"
     report = json.load(open(rep_f)) if rep_f.exists() else None
     cong = float(meta.get("congested_score", 5.5))
+    target = meta.get("target", TARGET_ABSOLUTE)
     with connect() as conn:
         hi = conn.execute("SELECT max(ts) FROM traffic_obs").fetchone()[0]
         panel = load_matrix(conn, hi - timedelta(days=HISTORY_DAYS), hi)
@@ -75,7 +80,7 @@ def main():
         if use_reg:
             reg = xgb.XGBRegressor()
             reg.load_model(MODELS / f"xgb_reg_h{h}.json")
-            score = np.clip(reg.predict(X[meta["features"]]), FREE, 9.5)
+            score = model_score(reg, X, meta["features"], target)
         else:
             score = np.clip(naive_forecast(X), FREE, 9.5)
         if use_cls:
@@ -85,6 +90,7 @@ def main():
         else:                                    # 0/1: congested by the served score
             p_cong = (score >= cong).astype(float)
         served[str(h)] = {"score": "xgboost" if use_reg else "naive_now",
+                          "target": target if use_reg else None,
                           "p_congested": "xgboost" if use_cls else "naive_now"}
         u = panel.units.iloc[X["unit"].values]
         rows.append(pd.DataFrame({"made_at": hi, "target_ts": hi + timedelta(minutes=30 * h),

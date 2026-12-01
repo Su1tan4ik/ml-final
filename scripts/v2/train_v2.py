@@ -9,8 +9,21 @@ Honest-evaluation rules carried over from V1:
   * classifier threshold tuned on a time-ordered validation tail of train, never on test
   * no leaky fills: missing values stay NaN (XGBoost handles them)
 
+Regressor = change vs naive, trained on absolute error (since feat/residual-target):
+  * target "residual_naive" (features_v2.TARGET_RESIDUAL): score = naive + model output
+  * objective "reg:absoluteerror": the model is judged (and put on the map) by MAE against
+    "as now". On real roads the score often does not change between slots; a squared-error
+    model then predicts the conditional MEAN, which smears small changes everywhere — better
+    R², worse MAE than "as now" (exactly what the server showed: h=1 R² 0.57 vs 0.34, MAE
+    0.352 vs 0.303). Absolute error predicts the MEDIAN change, which is 0 where nothing
+    happens, so the model keeps the naive value there and corrects only where it can.
+`--target absolute --objective reg:squarederror` = the previous behaviour.
+`--compare` also trains the previous setup (and residual + squared error) on the same rows
+and writes their test metrics to report.json (regression -> "variants"); they are not saved.
+
     venv/bin/python scripts/v2/train_v2.py                      # horizons 1,2,4
     venv/bin/python scripts/v2/train_v2.py --horizons 1 --days 14
+    venv/bin/python scripts/v2/train_v2.py --days 28 --compare    # new vs previous setup in report.json
 Outputs: models_v2/xgb_reg_h{h}.json, xgb_cls_h{h}.json, meta.json, report.json, active_units.csv
 """
 from __future__ import annotations
@@ -30,7 +43,8 @@ from sklearn.metrics import (f1_score, mean_absolute_error, mean_squared_error, 
 
 from common import ROOT
 from db import connect
-from features_v2 import FEATURES, FREE, GOOD_SLOT_SHARE, _slot_hist, build_rows, load_matrix, naive_forecast
+from features_v2 import (FEATURES, FREE, GOOD_SLOT_SHARE, TARGET_ABSOLUTE, TARGET_RESIDUAL, _slot_hist,
+                         build_rows, load_matrix, model_score, naive_forecast, target_base)
 
 OUT = ROOT / "models_v2"
 TEST_SHARE = 0.2
@@ -45,7 +59,10 @@ MAX_TRAIN_ROWS = 4_000_000
 REG_PARAMS = dict(n_estimators=600, max_depth=8, learning_rate=0.06, subsample=0.8,
                   colsample_bytree=0.8, min_child_weight=5, tree_method="hist",
                   early_stopping_rounds=40, n_jobs=-1)
-CLS_PARAMS = dict(REG_PARAMS, eval_metric="aucpr")
+CLS_PARAMS = dict(REG_PARAMS, eval_metric="aucpr")   # classifier: default logistic objective
+OBJECTIVE = "reg:absoluteerror"
+OBJECTIVES = ["reg:absoluteerror", "reg:squarederror", "reg:pseudohubererror"]
+PREVIOUS_SETUP = (TARGET_ABSOLUTE, "reg:squarederror")   # production before feat/residual-target
 
 
 def reg_metrics(y, p):
@@ -73,6 +90,12 @@ def main():
     ap.add_argument("--horizons", type=int, nargs="+", default=[1, 2, 4])
     ap.add_argument("--days", type=float, help="use only the last N days")
     ap.add_argument("--max-train-rows", type=int, default=MAX_TRAIN_ROWS)
+    ap.add_argument("--target", choices=[TARGET_RESIDUAL, TARGET_ABSOLUTE], default=TARGET_RESIDUAL,
+                    help="what the regressor learns: change vs naive (default) or the score itself")
+    ap.add_argument("--objective", choices=OBJECTIVES, default=OBJECTIVE,
+                    help="XGBoost regression objective (default: absolute error = optimises MAE)")
+    ap.add_argument("--compare", action="store_true",
+                    help="also train the previous setup on the same rows and report it (not saved)")
     a = ap.parse_args()
     with connect() as conn:
         lo, hi = conn.execute("SELECT min(ts), max(ts) FROM traffic_obs").fetchone()
@@ -81,7 +104,7 @@ def main():
         if a.days:
             lo = max(lo, hi - timedelta(days=a.days))
         panel = load_matrix(conn, lo, hi, min_ok_share=GOOD_SLOT_SHARE)   # partial scrapes = missing
-    run(panel, a.horizons, a.max_train_rows, OUT)
+    run(panel, a.horizons, a.max_train_rows, OUT, target=a.target, objective=a.objective, compare=a.compare)
 
 
 def publish(stage, out):
@@ -99,7 +122,16 @@ def publish(stage, out):
     shutil.rmtree(stage, ignore_errors=True)
 
 
-def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT):
+def fit_regressor(fit, val, target, objective=OBJECTIVE):
+    """XGBoost regressor on `target` (absolute score or change vs naive); early stopping on val."""
+    reg = xgb.XGBRegressor(**REG_PARAMS, objective=objective)
+    reg.fit(fit[FEATURES], fit["y"] - target_base(fit, target),
+            eval_set=[(val[FEATURES], val["y"] - target_base(val, target))], verbose=False)
+    return reg
+
+
+def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_RESIDUAL, objective=OBJECTIVE,
+        compare=False):
     t0 = time.time()
     final, out = out, out / ".staging"           # write here, publish() at the end
     shutil.rmtree(out, ignore_errors=True)
@@ -131,7 +163,7 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT):
                        "active_units": int(active.sum()), "test_from": str(panel.slots[split]),
                        "hours_covered": round(float(have.sum()) / 2, 1), "min_unit_obs": int(min_obs),
                        "small_data": bool(have.sum() < 48 * 7)},
-              "congested_score": CONGESTED, "horizons": {}}
+              "congested_score": CONGESTED, "target": target, "objective": objective, "horizons": {}}
 
     for h in horizons:
         th = time.time()
@@ -151,9 +183,8 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT):
         cut = int(len(train) * (1 - VAL_SHARE))
         fit, val = train.iloc[:cut], train.iloc[cut:]
 
-        reg = xgb.XGBRegressor(**REG_PARAMS)
-        reg.fit(fit[FEATURES], fit["y"], eval_set=[(val[FEATURES], val["y"])], verbose=False)
-        pred = reg.predict(test[FEATURES])
+        reg = fit_regressor(fit, val, target, objective)
+        pred = model_score(reg, test, FEATURES, target)
 
         ycls_fit, ycls_val = (fit["y"] >= CONGESTED).astype(int), (val["y"] >= CONGESTED).astype(int)
         res_h = {"rows": {"train": len(fit), "val": len(val), "test": len(test), "sample_frac": round(frac, 3)}}
@@ -167,6 +198,13 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT):
             "on_congested_targets": {"xgboost": reg_metrics(y[cong], pred[cong]),
                                      "naive_now": reg_metrics(y[cong], naive[cong])} if cong.sum() >= 20 else None,
             "best_iteration": int(reg.best_iteration)}
+        if compare:                                  # same rows, other setups; reported only
+            variants = {f"{target}/{objective}": res_h["regression"]["xgboost"]}
+            for tg, ob in (PREVIOUS_SETUP, (TARGET_RESIDUAL, "reg:squarederror")):
+                if (tg, ob) != (target, objective):
+                    alt = fit_regressor(fit, val, tg, ob)
+                    variants[f"{tg}/{ob}"] = reg_metrics(y, model_score(alt, test, FEATURES, tg))
+            res_h["regression"]["variants"] = variants
 
         if ycls_fit.sum() >= 20 and ycls_val.sum() >= 5:
             cls = xgb.XGBClassifier(**CLS_PARAMS)
@@ -192,11 +230,12 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT):
         print(f"h={h} ({30 * h} min): MAE xgb {r['xgboost']['mae']} vs naive {r['naive_now']['mae']} "
               f"vs profile {r['time_profile']['mae']} | R2 {r['xgboost']['r2']} vs {r['naive_now']['r2']}"
               + (f" | F1 {c['xgboost']['f1']} vs naive {c['naive_now']['f1']} (thr {c['threshold']})" if c else "")
+              + ("".join(f" | {k}: MAE {v['mae']}" for k, v in r["variants"].items()) if compare else "")
               + f" | {time.time() - th:.0f}s")
 
     units = panel.units[["edge_id", "dir"]].assign(active=active)
     units.to_csv(out / "active_units.csv", index=False)
-    json.dump({"features": FEATURES, "congested_score": CONGESTED, "free_score": FREE,
+    json.dump({"features": FEATURES, "congested_score": CONGESTED, "free_score": FREE, "target": target, "objective": objective,
                "thresholds": {h: v["classification"]["threshold"]
                               for h, v in report["horizons"].items() if v.get("classification")},
                "horizons": [int(h) for h in report["horizons"]]},

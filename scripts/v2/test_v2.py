@@ -4,6 +4,11 @@ Offline checks for the V2 model code (no DB, no network):
   2. live forecasting (origin = last observed slot) builds the same features as training
   3. the map gets the model only where it beat the naive "as now" forecast
   4. end-to-end training on a synthetic city (rush hours + AR noise + missing values)
+  5. residual target: score = naive + model output in training AND serving; old models
+     without meta "target" are still read as absolute scores
+  6. "sticky" city (the score often stays the same between slots, as on real roads): the
+     previous setup (absolute score, squared error) loses to naive on MAE while winning on R²
+     — what the server showed — and the new default (change vs naive, absolute error) beats it
 
     cd scripts/v2 && ../../venv/bin/python test_v2.py
 """
@@ -15,7 +20,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from features_v2 import FEATURES, SLOT_HIST_DAYS, Panel, _adjacency, _slot_hist, build_rows, extend
+from features_v2 import (FEATURES, FREE, SLOT_HIST_DAYS, TARGET_ABSOLUTE, TARGET_RESIDUAL, Panel, _adjacency,
+                         _slot_hist, build_rows, extend, model_score, naive_forecast)
 from train_v2 import run
 
 
@@ -100,11 +106,76 @@ def test_training():
     print("ok: end-to-end training on synthetic data, model beats naive")
 
 
+def test_residual_score():
+    class Const:                                       # stands in for a trained regressor
+        def predict(self, X):
+            return np.full(len(X), 0.5)
+    X = pd.DataFrame({"cur": [3.0, np.nan, np.nan, 9.4], "slot_hist_mean": [5.0, 4.0, np.nan, 2.0]})
+    np.testing.assert_allclose(naive_forecast(X), [3.0, 4.0, FREE, 9.4])
+    np.testing.assert_allclose(model_score(Const(), X, ["cur"], TARGET_RESIDUAL), [3.5, 4.5, 2.0, 9.5])
+    np.testing.assert_allclose(model_score(Const(), X, ["cur"], TARGET_ABSOLUTE), [FREE] * 4)
+    # predict_v2 reads models trained before the change (no "target" in meta.json) as absolute
+    src = (Path(__file__).parent / "predict_v2.py").read_text()
+    assert 'meta.get("target", TARGET_ABSOLUTE)' in src
+    print("ok: residual score = naive + model output (clipped); old models stay absolute")
+
+
+def sticky_panel(n_units=3000, days=3, seed=11, p_change=0.3) -> Panel:
+    """Synthetic city where a unit's score changes only in ~30% of slots (in steps of 0.5)
+    and otherwise repeats — like real Yandex colours, which mostly stay the same."""
+    p = synthetic_panel(n_units=n_units, days=days, seed=seed)
+    rng = np.random.default_rng(seed)
+    S = p.S.copy()
+    x = S[:, 0].copy()
+    for j in range(1, S.shape[1]):
+        v = p.S[:, j]
+        x = np.where((rng.random(n_units) < p_change) & ~np.isnan(v), np.round(v * 2) / 2, x)
+        S[:, j] = np.where(np.isnan(v), np.nan, x)
+    return Panel(S, p.units, p.slots, p.weather, p.adj)
+
+
+def test_training_residual_vs_absolute():
+    """--compare trains the other setups on the same rows; meta.json records target/objective."""
+    import json
+    p = synthetic_panel(seed=3)
+    with tempfile.TemporaryDirectory() as d:
+        rep = run(p, [1], out=Path(d), compare=True)
+        r = rep["horizons"]["1"]["regression"]
+        meta = json.load(open(Path(d) / "meta.json"))
+        assert rep["target"] == meta["target"] == TARGET_RESIDUAL
+        assert rep["objective"] == meta["objective"] == "reg:absoluteerror"
+        assert set(r["variants"]) == {"residual_naive/reg:absoluteerror", "absolute/reg:squarederror",
+                                      "residual_naive/reg:squarederror"}
+        assert r["variants"]["residual_naive/reg:absoluteerror"] == r["xgboost"]
+        assert r["xgboost"]["mae"] < r["naive_now"]["mae"]
+    print("ok: --compare reports the previous setup, meta.json records target + objective")
+
+
+def test_sticky_city():
+    """Reproduces the server problem and checks the fix (h=1: 30 min, h=4: 2 h)."""
+    with tempfile.TemporaryDirectory() as d:
+        rep = run(sticky_panel(), [1, 4], out=Path(d), compare=True)
+    for h, r in rep["horizons"].items():
+        v, nv = r["regression"]["variants"], r["regression"]["naive_now"]
+        new, old = v["residual_naive/reg:absoluteerror"], v["absolute/reg:squarederror"]
+        print(f"   sticky h={h}: MAE new {new['mae']} | previous {old['mae']} | naive {nv['mae']}"
+              f"   (R² new {new['r2']} | previous {old['r2']} | naive {nv['r2']})")
+        assert new["mae"] < nv["mae"], f"h={h}: new setup should beat naive on MAE"
+        assert new["mae"] < old["mae"], f"h={h}: new setup should beat the previous one on MAE"
+    h1 = rep["horizons"]["1"]["regression"]
+    old, nv = h1["variants"]["absolute/reg:squarederror"], h1["naive_now"]
+    assert old["mae"] > nv["mae"] and old["r2"] > nv["r2"], "sticky city should reproduce the server problem"
+    print("ok: sticky city — previous setup loses to naive on MAE (as on the server), new one wins")
+
+
 if __name__ == "__main__" and "--db" not in __import__("sys").argv:
     test_no_leakage()
     test_serving_matches_training()
     test_serving_choice()
     test_training()
+    test_residual_score()
+    test_training_residual_vs_absolute()
+    test_sticky_city()
 
 
 def test_db_end_to_end():
