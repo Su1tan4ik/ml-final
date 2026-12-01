@@ -116,7 +116,7 @@ def test_residual_score():
     np.testing.assert_allclose(model_score(Const(), X, ["cur"], TARGET_ABSOLUTE), [FREE] * 4)
     # predict_v2 reads models trained before the change (no "target" in meta.json) as absolute
     src = (Path(__file__).parent / "predict_v2.py").read_text()
-    assert 'meta.get("target", TARGET_ABSOLUTE)' in src
+    assert 'meta.get("target", TARGET_ABSOLUTE)' in src and 'attr("target")' in src
     print("ok: residual score = naive + model output (clipped); old models stay absolute")
 
 
@@ -148,6 +148,11 @@ def test_training_residual_vs_absolute():
                                       "residual_naive/reg:squarederror"}
         assert r["variants"]["residual_naive/reg:absoluteerror"] == r["xgboost"]
         assert r["xgboost"]["mae"] < r["naive_now"]["mae"]
+        import xgboost as xgb                          # the saved model carries its own target
+        m = xgb.XGBRegressor()
+        m.load_model(Path(d) / "xgb_reg_h1.json")
+        assert m.get_booster().attr("target") == TARGET_RESIDUAL
+        assert m.get_booster().attr("objective") == "reg:absoluteerror"
     print("ok: --compare reports the previous setup, meta.json records target + objective")
 
 

@@ -127,6 +127,9 @@ def fit_regressor(fit, val, target, objective=OBJECTIVE):
     reg = xgb.XGBRegressor(**REG_PARAMS, objective=objective)
     reg.fit(fit[FEATURES], fit["y"] - target_base(fit, target),
             eval_set=[(val[FEATURES], val["y"] - target_base(val, target))], verbose=False)
+    # the target travels inside the model file: predict_v2 trusts it over meta.json, so a model
+    # swapped in by a training that finishes while a forecast runs is still read correctly
+    reg.get_booster().set_attr(target=target, objective=objective)
     return reg
 
 

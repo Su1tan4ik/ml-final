@@ -7,8 +7,9 @@ Per horizon the model is served only if it beat the naive "as now" forecast on t
 period of its last training (report.json); otherwise the naive forecast is written.
 What was served goes to models_v2/serving.json (and /api/report).
 The regressor's output is turned into a score by features_v2.model_score according to
-meta.json "target" (residual models add their output to the naive forecast; models trained
-before that change have no "target" and are read as absolute scores).
+the "target" stored in the model file itself (fallback: meta.json "target"; models trained before
+that change have neither and are read as absolute scores). Residual models add their output to
+the naive forecast.
 
     venv/bin/python scripts/v2/predict_v2.py            # origin = latest scraped slot
 """
@@ -80,7 +81,7 @@ def main():
         if use_reg:
             reg = xgb.XGBRegressor()
             reg.load_model(MODELS / f"xgb_reg_h{h}.json")
-            score = model_score(reg, X, meta["features"], target)
+            score = model_score(reg, X, meta["features"], reg.get_booster().attr("target") or target)
         else:
             score = np.clip(naive_forecast(X), FREE, 9.5)
         if use_cls:
