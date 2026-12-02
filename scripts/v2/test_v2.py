@@ -348,6 +348,39 @@ def test_red_share():
     print(f"ok: 3-week forecast — mean {F[0]:.1f} (orange) but red share {Rh[0]:.2f} -> shown red")
 
 
+def test_closures_llm_mapping():
+    """Claude's JSON (closures_llm) -> closures matched to graph streets; no API call."""
+    from datetime import date, time as dtime
+    from closures import Closure, StreetKey, find_streets
+    from closures_llm import SCHEMA, to_closures
+    index = {"абай|avenue": StreetKey("абай", "avenue", ["проспект Абая"], 9000.0),
+             "абай|street": StreetKey("абай", "street", ["улица Абая"], 900.0),
+             "сейфуллин|avenue": StreetKey("сейфуллин", "avenue", ["проспект Сейфуллина"], 7000.0),
+             "достык|avenue": StreetKey("достык", "avenue", ["проспект Достык"], 6000.0)}
+    res = {"closures": [
+        {"street": "Абая", "street_type": "avenue", "from_street": "Сейфуллина", "to_street": "Достык",
+         "at_junction_with": "", "starts_on": "2026-12-05", "ends_on": "2026-12-07", "time_from": "23:00",
+         "time_to": "06:00", "kind": "full", "evidence": "проспект Абая от Сейфуллина до Достык"},
+        {"street": "Сейфуллина", "street_type": "avenue", "from_street": "Абая", "to_street": "",
+         "at_junction_with": "", "starts_on": "", "ends_on": "", "time_from": "", "time_to": "",
+         "kind": "partial", "evidence": "сужение"},
+        {"street": "Несуществующая", "street_type": "street", "from_street": "", "to_street": "",
+         "at_junction_with": "", "starts_on": "2026-12-05", "ends_on": "", "time_from": "", "time_to": "",
+         "kind": "full", "evidence": "?"}]}
+    cs = to_closures(res, index, find_streets, Closure)
+    assert len(cs) == 2                                      # an unknown street is dropped
+    a, b = cs
+    assert a.street.best.names[0] == "проспект Абая"        # the type word picks the avenue
+    assert a.from_street.best.key == "сейфуллин" and a.to_street.best.key == "достык"
+    assert (a.starts_on, a.ends_on, a.time_from, a.time_to) == (date(2026, 12, 5), date(2026, 12, 7),
+                                                                dtime(23, 0), dtime(6, 0))
+    assert a.confidence == 0.9 and a.kind == "full"
+    assert b.from_street is None and b.to_street is None    # half a section is not a section
+    assert b.kind == "partial" and b.starts_on is None and b.confidence == 0.55
+    assert SCHEMA["properties"]["closures"]["items"]["additionalProperties"] is False
+    print("ok: Claude's closure JSON -> graph streets, section only with both ends, dates and hours parsed")
+
+
 def test_weather_frame():
     """Real weather rows (float64 / Decimal from the DB) must fit the float32 frame."""
     from decimal import Decimal
@@ -427,6 +460,7 @@ if __name__ == "__main__" and "--db" not in __import__("sys").argv:
     test_interval()
     test_incidents()
     test_red_share()
+    test_closures_llm_mapping()
     test_directed_neighbours()
     test_closure_features()
     test_closure_gate()

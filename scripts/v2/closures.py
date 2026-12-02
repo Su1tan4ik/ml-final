@@ -377,8 +377,31 @@ def closure_edges(conn, c: Closure) -> tuple[StreetKey, list[int], float]:
     return sk, _edges(conn, sk.names), -0.25 if (c.from_street or c.at_junction) else -0.1
 
 
-def store(conn, posts: list[Post], dry: bool = False) -> list[dict]:
+def parse_with_llm(conn, client, src: str, p: Post, index) -> list[Closure] | None:
+    """Claude's reading of the post (closures_llm), cached per post text; None = use the rules."""
+    import closures_llm
+    if not RELEVANT.search(p.body or ""):
+        return []                                         # no closure words at all: nothing to ask
+    posted = (p.posted_at or datetime.now(timezone.utc)).astimezone(ALMATY).date()
+    try:
+        res = closures_llm.cached_or_ask(conn, client, src, p.post_id, p.body, posted)
+    except Exception as e:  # noqa: BLE001 — API / network problems: fall back to the rules
+        print(f"  llm failed for #{p.post_id}: {type(e).__name__}: {e}"[:200])
+        return None
+    return None if res is None else closures_llm.to_closures(res, index, find_streets, Closure)
+
+
+def store(conn, posts: list[Post], dry: bool = False, parser: str = "auto") -> list[dict]:
     index = build_index(conn)
+    client = None
+    if parser in ("auto", "llm"):
+        import closures_llm
+        conn.execute(closures_llm.DDL)
+        conn.commit()
+        if closures_llm.available():
+            client = closures_llm._client()
+        elif parser == "llm":
+            raise SystemExit("ANTHROPIC_API_KEY is not set")
     src = "telegram:" + CHANNEL
     if not dry:
         with conn.cursor() as cur:
@@ -391,7 +414,10 @@ def store(conn, posts: list[Post], dry: bool = False) -> list[dict]:
         posts = [Post(*r) for r in rows]
     result = []
     for p in posts:
-        for seq, c in enumerate(parse_post(p, index)):
+        found = parse_with_llm(conn, client, src, p, index) if parser != "rules" else None
+        if found is None and parser == "llm":
+            continue
+        for seq, c in enumerate(parse_post(p, index) if found is None else found):
             sk, edges, dconf = closure_edges(conn, c)
             conf = max(0.05, round(c.confidence + dconf - (0.3 if not edges else 0), 2))
             ends = c.ends_on or (c.starts_on + timedelta(days=OPEN_END_DAYS) if c.starts_on else None)
@@ -431,11 +457,13 @@ def main():
     ap.add_argument("--pages", type=int, default=1, help="channel pages to read (~20 posts each)")
     ap.add_argument("--file", help="parse a saved t.me/s page instead of fetching")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--parser", choices=["auto", "rules", "llm"], default="auto",
+                    help="auto = Claude when ANTHROPIC_API_KEY is set (cached per post), else the rules")
     a = ap.parse_args()
     t0 = time.time()
     posts = parse_channel_html(open(a.file, encoding="utf-8").read()) if a.file else fetch(a.pages)
     with connect() as conn:
-        res = store(conn, posts, dry=a.dry_run)
+        res = store(conn, posts, dry=a.dry_run, parser=a.parser)
     for r in res:
         print(f"  #{r['post_id']}.{r['seq']} {r['starts_on']}..{r['ends_on']} {r['time_from'] or ''}-{r['time_to'] or ''} "
               f"{r['kind']:<7} conf {r['confidence']:.2f} {r['street']} [{r['from_street']} -> {r['to_street']}] "
