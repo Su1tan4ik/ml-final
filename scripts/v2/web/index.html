@@ -100,12 +100,13 @@
     <div class="muted" id="slot">загрузка…</div>
     <div style="margin-top:6px">Показать: <select id="h"><option value="0">сейчас</option></select></div>
     <div style="margin-top:6px">или на дату: <input type="datetime-local" id="at" step="3600"> <button id="at-clear" title="вернуться к «сейчас»">×</button></div>
-    <div class="muted" style="font-size:12px;margin-top:2px">будущее — прогноз на 3 недели (типичная неделя), прошлое — что было</div>
+    <div class="muted" style="font-size:12px;margin-top:2px">будущее: до 2 ч — наша модель, дальше — прогноз на 3 недели (типичная неделя); прошлое — что было</div>
     <div id="cmp-row" style="margin-top:6px;display:none">
       для прошедшего часа: <select id="at-src">
         <option value="obs">факт — что показывал Яндекс</option>
         <option value="h1">наш прогноз, сделанный за 30 мин</option>
         <option value="h2">наш прогноз, сделанный за 1 ч</option>
+        <option value="h3">наш прогноз, сделанный за 1.5 ч</option>
         <option value="h4">наш прогноз, сделанный за 2 ч</option>
         <option value="long">наш прогноз на 3 недели (сделан в прошлые дни)</option>
       </select>
@@ -446,7 +447,9 @@ async function loadTraffic() {
   const src = fc.source;
   $('slot').innerHTML = !fc.ts ? 'нет данных в БД'
     : fc.summary ? compareText(fc)
-    : src ? (src.kind === 'observed' ? `было: срез ${local(fc.ts)}` : `прогноз на ${local(fc.ts)} (типичная неделя, расчёт от ${src.made_on})`) + ` · ${int(fc.features.length)} участков`
+    : src ? (src.kind === 'observed' ? `было: срез ${local(fc.ts)}`
+           : src.kind === 'short_forecast' ? `прогноз модели на ${local(fc.ts)} (сделан в ${hm(src.made_at)}, на ${30 * src.h} мин вперёд)`
+           : `прогноз на ${local(fc.ts)} (типичная неделя, расчёт от ${src.made_on})`) + ` · ${int(fc.features.length)} участков`
     : `срез: ${local(fc.ts)}${H() ? ` · прогноз +${30 * H()} мин` : ''} · ${int(fc.features.length)} участков`;
   const when = at || new Date(new Date(fc.ts).getTime() + 30 * 60000 * (src ? 0 : H()));
   loadMapClosures(when);

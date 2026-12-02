@@ -174,7 +174,7 @@ def test_jam_lift_serving():
     s, p, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, reg, _FakeCls([0.9, 0.1, 0.6], lift))
     np.testing.assert_allclose(s, [6.5, 2.0, 6.5])         # target from the model file, lift applied
     assert info == {"score": "xgboost", "target": TARGET_RESIDUAL, "p_congested": "xgboost",
-                    "jam_lift": {"threshold": 0.5, "level": 6.5}}
+                    "jam_lift": {"threshold": 0.5, "level": 6.5, "group": "all"}}   # pre-split models
     s, _, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, reg, _FakeCls([0.9, 0.1, 0.6], {}))
     np.testing.assert_allclose(s, [2.0, 2.0, 3.0])
     assert info["jam_lift"] is None                          # classifier without a lift: no change
@@ -183,7 +183,29 @@ def test_jam_lift_serving():
     s, p, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, _FakeReg(1.0, {}), None)
     np.testing.assert_allclose(s, [FREE] * 3)
     np.testing.assert_allclose(p, [0, 0, 0])                 # old model (no target attr) read as absolute
-    print("ok: jam lift — applied only with a served model and a lift stored in the classifier file")
+    # peak / off-peak settings, picked by the target time (Almaty = UTC+5; 02.12.2026 is a Wednesday)
+    import json
+    split = {"jam_lift": json.dumps({"peak_hours": [18], "peak": {"threshold": 0.5, "level": 7.5}, "offpeak": None})}
+    ts = lambda x: pd.Timestamp(x, tz="UTC")
+    s, _, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, reg, _FakeCls([0.9, 0.1, 0.6], split),
+                              target_ts=ts("2026-12-02 13:30"))   # 18:30 Almaty, weekday -> peak
+    np.testing.assert_allclose(s, [7.5, 2.0, 7.5])
+    assert info["jam_lift"] == {"threshold": 0.5, "level": 7.5, "group": "peak"}
+    for off in ("2026-12-02 03:00", "2026-12-05 13:30"):    # 08:00 weekday; 18:30 on a Saturday
+        s, _, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, reg, _FakeCls([0.9, 0.1, 0.6], split),
+                                  target_ts=ts(off))
+        np.testing.assert_allclose(s, [2.0, 2.0, 3.0])
+        assert info["jam_lift"] is None
+    print("ok: jam lift — only with a served model; peak / off-peak settings from the classifier file")
+
+
+def test_peak_hours():
+    """Rush hours are found from the training period: the synthetic city peaks at 08:30 and 18:30."""
+    from train_v2 import find_peak_hours
+    p = synthetic_panel(n_units=400, days=10)
+    peaks = find_peak_hours(p, np.ones(400, bool), 48 * 8)
+    assert 8 in peaks and 18 in peaks and 3 not in peaks and 13 not in peaks, peaks
+    print(f"ok: peak hours found from data: {peaks}")
 
 
 def _closure(units, posted, d1, d2=None, t1=None, t2=None):
@@ -294,15 +316,14 @@ def test_sticky_city():
     for h, r in rep["horizons"].items():
         j = r["jam_lift"]
         assert j is not None and "plain" in j["test"] and "naive_now" in j["test"]
+        pl, li = j["test"]["plain"], j["test"]["lifted"]
+        assert set(j["groups"]) == {"peak", "offpeak"}
         if j["serve"]:
-            pl, li = j["test"]["plain"], j["test"]["lifted"]
-            assert li["red_f1"] >= pl["red_f1"] + 0.02 and li["mae"] <= pl["mae"] * 1.02
-            assert li["same_color"] >= pl["same_color"] - 0.01
-        print(f"   sticky h={h}: jam lift {j['threshold']}->{j['level']} serve={j['serve']} | colour "
-              f"{j['test']['plain']['same_color']} -> {j['test'].get('lifted', j['test']['plain'])['same_color']}"
-              f" | red F1 {j['test']['plain']['red_f1']} -> {j['test'].get('lifted', j['test']['plain'])['red_f1']}"
-              f" | red forecast {j['test']['plain']['red_forecast']} -> "
-              f"{j['test'].get('lifted', j['test']['plain'])['red_forecast']} (observed {j['test']['plain']['red_observed']})")
+            assert li["mae"] <= pl["mae"] * 1.02 and li["same_color"] >= pl["same_color"] - 0.01
+            assert any(g["serve"] for g in j["groups"].values())
+        print(f"   sticky h={h}: jam lift serve={j['serve']} peak hours {j['peak_hours']} | colour "
+              f"{pl['same_color']} -> {li['same_color']} | red F1 {pl['red_f1']} -> {li['red_f1']}"
+              f" | red forecast {pl['red_forecast']} -> {li['red_forecast']} (observed {pl['red_observed']})")
     print("ok: sticky city — previous setup loses to naive on MAE (as on the server), new one wins")
 
 
@@ -314,6 +335,7 @@ if __name__ == "__main__" and "--db" not in __import__("sys").argv:
     test_residual_score()
     test_training_residual_vs_absolute()
     test_jam_lift_serving()
+    test_peak_hours()
     test_weather_frame()
     test_closure_features()
     test_closure_gate()

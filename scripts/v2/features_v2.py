@@ -286,6 +286,12 @@ def color_level(score) -> np.ndarray:
     return np.digitize(np.asarray(score, dtype=float), COLOR_BOUNDS)
 
 
+def lift_group(target_ts, peak_hours) -> str:
+    """'peak' for a weekday target time (Almaty) whose hour is one of peak_hours, else 'offpeak'."""
+    loc = pd.Timestamp(target_ts).tz_convert("UTC") + pd.Timedelta(hours=ALMATY_UTC_OFFSET)
+    return "peak" if loc.dayofweek < 5 and loc.hour in set(peak_hours) else "offpeak"
+
+
 def jam_lift(score: np.ndarray, p_congested: np.ndarray, threshold: float, level: float) -> np.ndarray:
     """The regressor (absolute error = median) is cautious with rare, sharp jams; where the jam
     classifier is confident (p >= threshold) the score is raised to at least `level`."""
