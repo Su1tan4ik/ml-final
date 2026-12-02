@@ -36,12 +36,14 @@ PARAMS = dict(n_estimators=800, max_depth=6, learning_rate=0.05, subsample=0.8, 
               early_stopping_rounds=40)
 
 
-def rows_for_origin(S, slots, H, hours, asof, highway):
-    """Feature rows for every (unit, target hour) of the 7 days after `asof` with an observation."""
+def rows_for_origin(S, slots, H, hours, asof, highway, P=None, n_hours=LEAD_DAYS * 24, with_target=True):
+    """Feature rows for every (unit, target hour) of the n_hours after `asof`: only hours with an
+    observation (training), or every unit (with_target=False, the live forecast)."""
     k = int(np.searchsorted(slots, asof))                      # slots before asof
-    P = fit_profile(S[:, :k], slots[:k], asof=asof)
+    if P is None:
+        P = fit_profile(S[:, :k], slots[:k], asof=asof)
     start = asof.ceil("h")
-    F = predict_hours(P, start, LEAD_DAYS * 24)                 # [n, 168]
+    F = predict_hours(P, start, n_hours)                        # [n, n_hours]
     past = predict_hours(P, start - pd.Timedelta(hours=72), 72)  # profile for the last 72 h (in-sample)
     hpos = {t: i for i, t in enumerate(hours)}
     last = [hpos.get(start - pd.Timedelta(hours=72 - i)) for i in range(72)]
@@ -50,15 +52,18 @@ def rows_for_origin(S, slots, H, hours, asof, highway):
     with np.errstate(invalid="ignore"):
         dev24, dev72 = np.nanmean(dev[:, -24:], 1), np.nanmean(dev, 1)
     frames = []
-    for i in range(LEAD_DAYS * 24):
+    for i in range(n_hours):
         t = start + pd.Timedelta(hours=i)
-        j = hpos.get(t)
-        if j is None:
-            continue
-        y = H[:, j]
-        ok = ~np.isnan(y)
-        if not ok.any():
-            continue
+        if with_target:
+            j = hpos.get(t)
+            if j is None:
+                continue
+            y = H[:, j]
+            ok = ~np.isnan(y)
+            if not ok.any():
+                continue
+        else:
+            y, ok = np.full(len(H), np.nan, np.float32), np.ones(len(H), bool)
         wk = hpos.get(t - pd.Timedelta(days=7))
         week_ago = H[:, wk] if wk is not None and t - pd.Timedelta(days=7) < asof else np.full(len(H), np.nan)
         same_hour_yday = dev[:, 72 - 24 + (i % 24)] if i % 24 < 24 else np.nan
@@ -70,6 +75,59 @@ def rows_for_origin(S, slots, H, hours, asof, highway):
             "dev24": dev24[ok], "dev72": dev72[ok], "hour": loc.hour, "dow": dt, "weekend": int(dt >= 5),
             "highway": highway[ok], "y": y[ok]}))
     return pd.concat(frames, ignore_index=True) if frames else None
+
+
+CORRECT_HOURS = 48       # validated so far for 1-2 days ahead only (backtest 2026-12-02); beyond: the profile
+MIN_GAIN = 0.02          # the nightly holdout must show >= 2% lower MAE than the profile to serve
+
+
+def fit_correction(S, slots, highway, now):
+    """Nightly: train the correction on past forecast days (sample units), check it on the last two
+    forecast days (lead <= CORRECT_HOURS) against the profile; refit on everything if it wins.
+    Returns (model or None, report)."""
+    H, hours = hourly_actual(S, slots)
+    first = (slots[0] + pd.Timedelta(hours=ALMATY_UTC_OFFSET)).normalize()
+    last = (now + pd.Timedelta(hours=ALMATY_UTC_OFFSET)).normalize()
+    origins = [d - pd.Timedelta(hours=1) for d in pd.date_range(first + pd.Timedelta(days=8), last, freq="D")]
+    origins = [o for o in origins if o < now]
+    if len(origins) < 5:
+        return None, {"serve": False, "reason": f"only {len(origins)} forecast days of history"}
+    df = pd.concat([r for o in origins if (r := rows_for_origin(S, slots, H, hours, o, highway)) is not None],
+                   ignore_index=True)
+    hold = origins[-2]
+    train = df[(df["origin"] < hold) & (df["target"] < hold)]
+    test = df[(df["origin"] >= hold) & (df["lead_h"] <= CORRECT_HOURS)]
+    if len(train) < 100_000 or len(test) < 10_000:
+        return None, {"serve": False, "reason": f"too few rows (train {len(train)}, test {len(test)})"}
+    train = train.sample(n=min(len(train), 3_000_000), random_state=0).sort_values("origin")
+    cut = int(len(train) * 0.85)
+    m = xgb.XGBRegressor(**PARAMS)
+    m.fit(train.iloc[:cut][FEATS], train.iloc[:cut]["y"] - train.iloc[:cut]["profile"],
+          eval_set=[(train.iloc[cut:][FEATS], train.iloc[cut:]["y"] - train.iloc[cut:]["profile"])], verbose=False)
+    pred = np.clip(test["profile"].values + m.predict(test[FEATS]), FREE, 9.5)
+    mae_p = float(np.mean(np.abs(test["profile"] - test["y"])))
+    mae_m = float(np.mean(np.abs(pred - test["y"])))
+    rep = {"holdout_from": str(hold), "rows_train": int(len(train)), "rows_holdout": int(len(test)),
+           "mae_profile": round(mae_p, 4), "mae_ml": round(mae_m, 4), "best_iteration": int(m.best_iteration),
+           "hours_corrected": CORRECT_HOURS, "serve": bool(mae_m <= mae_p * (1 - MIN_GAIN))}
+    if not rep["serve"]:
+        return None, rep
+    full = df[df["target"] < now].sample(n=min(len(df), 3_000_000), random_state=1)
+    final = xgb.XGBRegressor(**{**{k: v for k, v in PARAMS.items() if k != "early_stopping_rounds"},
+                                "n_estimators": int(m.best_iteration) + 1})
+    final.fit(full[FEATS], full["y"] - full["profile"], verbose=False)
+    return final, rep
+
+
+def apply_correction(model, S, slots, highway, asof, P, F):
+    """Corrected copy of the hourly profile forecast F [units, hours] (hours from asof.ceil('h')):
+    the first CORRECT_HOURS hours get profile + model change."""
+    H, hours = hourly_actual(S, slots)
+    rows = rows_for_origin(S, slots, H, hours, asof, highway, P=P, n_hours=CORRECT_HOURS, with_target=False)
+    out = F.copy()
+    delta = model.predict(rows[FEATS])
+    out[rows["unit"].values, rows["lead_h"].values - 1] = np.clip(rows["profile"].values + delta, FREE, 9.5)
+    return out
 
 
 FEATS = ["profile", "week_ago", "dev_same_hour_yday", "dev24", "dev72", "lead_h", "hour", "dow", "weekend", "highway"]

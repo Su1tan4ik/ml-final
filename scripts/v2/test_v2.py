@@ -381,6 +381,25 @@ def test_closures_llm_mapping():
     print("ok: Claude's closure JSON -> graph streets, section only with both ends, dates and hours parsed")
 
 
+def test_long_correction_applies_48h():
+    """The 1-2 day correction changes only the first CORRECT_HOURS hours of the 3-week forecast."""
+    import long_ml
+    from long_profile import fit_profile, predict_hours
+
+    class Plus:                                            # stands in for the nightly model: +0.5
+        def predict(self, X):
+            return np.full(len(X), 0.5)
+    p = synthetic_panel(n_units=40, days=9)
+    start = (p.slots[-1] + pd.Timedelta(minutes=30)).ceil("h")
+    P = fit_profile(p.S, p.slots, asof=p.slots[-1])
+    F = predict_hours(P, start, 72)
+    G = long_ml.apply_correction(Plus(), p.S, p.slots, p.units["highway"].values.astype(int), start, P, F)
+    h = long_ml.CORRECT_HOURS
+    np.testing.assert_allclose(G[:, :h], np.clip(F[:, :h] + 0.5, 1.5, 9.5), rtol=1e-6)
+    np.testing.assert_array_equal(G[:, h:], F[:, h:])
+    print(f"ok: 1-2 day correction touches only the first {h} hours of the 3-week forecast")
+
+
 def test_weather_frame():
     """Real weather rows (float64 / Decimal from the DB) must fit the float32 frame."""
     from decimal import Decimal
@@ -461,6 +480,7 @@ if __name__ == "__main__" and "--db" not in __import__("sys").argv:
     test_incidents()
     test_red_share()
     test_closures_llm_mapping()
+    test_long_correction_applies_48h()
     test_directed_neighbours()
     test_closure_features()
     test_closure_gate()
