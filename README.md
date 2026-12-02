@@ -20,41 +20,103 @@ model retraining and the web dashboard.
 
 ## Results
 
-**Short-term forecast** (XGBoost, out-of-time test = last 20% of 28 days; 59 thousand active
-segment × direction units). MAE in congestion points (scale 1.5 = free … 9.5 = standstill):
+All numbers are from the running system: the model trained on 2026-12-02 16:24 UTC on all data
+collected so far (17.11 – 02.12, 737 half-hour snapshots, 103 401 segment × direction units, of
+which 59 400 are "active", not free 99% of the time). The test set is the **last 20% of the period**
+(29.11 19:00 – 02.12 21:00 Almaty, 7.76 million forecasts). The model never saw it. Scores are
+congestion points: 1.5 = free … 9.5 = standstill.
 
-| Horizon | **Model** | Previous model | Naive "as now" | Typical for this time |
-|---|---|---|---|---|
-| 30 min | **0.262** | 0.334 | 0.307 | 0.355 |
-| 1 h | **0.276** | 0.355 | 0.358 | 0.356 |
-| 2 h | **0.284** | 0.367 | 0.399 | 0.356 |
+### 1. Short-term forecast, test set
 
-Jam classifier (score ≥ 5.5), F1: 0.55 / 0.52 / 0.50 against 0.46 / 0.40 / 0.31 for the naive
-forecast. The model beats the naive forecast by 15% / 23% / 29% and the previous version by ~22%.
+| Horizon | MAE model | MAE naive "as now" | MAE "typical for this time" | Gain vs naive | R² model / naive | RMSE model / naive |
+|---|---|---|---|---|---|---|
+| 30 min | **0.292** | 0.344 | 0.381 | −15% | 0.544 / 0.326 | 0.747 / 0.908 |
+| 1 h | **0.308** | 0.403 | 0.382 | −23% | 0.524 / 0.196 | 0.763 / 0.991 |
+| 1.5 h | **0.314** | 0.432 | 0.382 | −27% | 0.518 / 0.113 | 0.768 / 1.041 |
+| 2 h | **0.317** | 0.453 | 0.382 | −30% | 0.511 / 0.052 | 0.773 / 1.076 |
 
-**Red (jam) segments on the map.** A median model is cautious with rare, sharp jams. In rush hours
-it drew red on about 1% of segments, against 3.6% in reality. Where the jam classifier is confident,
-the map score is now lifted to red (`jam_lift`).
+The model beats both baselines on every horizon. It is shown on the map only where it beats the
+naive forecast; it does on all four.
+
+### 2. Jam classifier: will the segment be congested (score ≥ 5.5, 2.6% of cases)?
+
+| Horizon | F1 | Precision | Recall | ROC-AUC | F1 naive |
+|---|---|---|---|---|---|
+| 30 min | **0.560** | 0.514 | 0.613 | 0.967 | 0.483 |
+| 1 h | **0.531** | 0.474 | 0.604 | 0.961 | 0.419 |
+| 1.5 h | **0.517** | 0.448 | 0.612 | 0.959 | 0.366 |
+| 2 h | **0.513** | 0.446 | 0.603 | 0.958 | 0.333 |
+
+The probability threshold is tuned for F1 on the validation tail (0.225–0.275), never on the test set.
+
+### 3. Red (jam) segments on the map (score ≥ 6.5)
+
+A median model is cautious with rare, sharp jams. Where the jam classifier is confident, the map
+score is lifted to red (`jam_lift`).
 - The setting is chosen separately for **rush hours** and the rest of the time. Rush hours are
   weekday hours with ≥ 1.5× the usual share of red, found from the data: 8–9 and 16–19 Almaty.
-- Each setting is chosen on validation and switched on only if the test confirms it.
+- Each setting is picked on validation and switched on only if the test confirms it.
 - The validation tail is stretched back to hold two weekdays' rush hours: a weekend tail has none
   to tune on.
 
-| Horizon | Red F1 without lift → with lift | Naive "as now" | Red in rush hours, forecast (reality 3.6%) | MAE cost |
+| Horizon | Red F1: without lift → with lift | Red F1 naive | Colour matches Yandex, model / naive | Red in rush hours: forecast → with lift (reality 3.6%) | MAE cost |
+|---|---|---|---|---|---|
+| 30 min | 0.300 → **0.386** | 0.375 | **87.0%** / 85.0% | 1.2% → 2.9% | +0.8% |
+| 1 h | 0.261 → **0.376** | 0.333 | **86.5%** / 82.6% | 1.0% → 2.8% | +0.7% |
+| 1.5 h | 0.238 → **0.368** | 0.290 | **86.3%** / 81.5% | 0.9% → 2.7% | +0.8% |
+| 2 h | 0.247 → **0.382** | 0.267 | **86.2%** / 80.8% | 0.9% → 2.7% | +1.1% |
+
+### 4. Live check: what the map showed against what Yandex showed later
+
+Every forecast is stored and compared with the snapshot taken at its target time. On the same
+segments, the naive forecast is the snapshot at the moment the forecast was made.
+- Period: 42 forecast runs, 01.12 20:30 – 02.12 17:00 UTC, about 2 million checks per horizon.
+- The 1.5 h horizon started at 17:00 UTC, so it has no checks yet.
+
+| Horizon | MAE model | MAE naive | Gain | Colour matches, model / naive |
 |---|---|---|---|---|
-| 30 min | 0.30 → **0.39** | 0.37 | 1.2% → 2.9% | +0.8% |
-| 1 h | 0.26 → **0.38** | 0.33 | 1.0% → 2.8% | +0.7% |
-| 1.5 h | 0.24 → **0.37** | 0.29 | 0.9% → 2.7% | +0.8% |
-| 2 h | 0.25 → **0.38** | 0.27 | 0.9% → 2.7% | +1.1% |
+| 30 min | **0.343** | 0.398 | −14% | **85.0%** / 83.0% |
+| 1 h | **0.369** | 0.479 | −23% | **84.0%** / 79.8% |
+| 2 h | **0.395** | 0.564 | −30% | **83.1%** / 76.8% |
 
-**Live check of what the map showed.** We compare stored forecasts with what Yandex later showed,
-city-wide. Morning rush, 08:00–10:00 Almaty, MAE of the forecast made 30 min / 1 h / 2 h ahead:
-before the change (01.12) 0.48 / 0.59 / 0.52, after it (02.12) **0.38 / 0.40 / 0.41**. Colour on
-the map matched Yandex on 82–85% of segments.
+Morning rush (08:00–10:00 Almaty), MAE of the map before the change (01.12) and after it (02.12):
+0.48 → **0.38** (30 min), 0.59 → **0.40** (1 h), 0.52 → **0.41** (2 h).
 
-**3-week forecast** ("typical week", recent weeks weigh more, public holidays = Sunday): hourly
-MAE 0.21–0.22 for 1–5 days ahead against 0.24–0.26 for "same as a week ago".
+### 5. Previous model against the current one (same rows, test period ending 01.12)
+
+| Horizon | Current (change vs "as now", absolute error) | Previous (score, squared error) | Naive |
+|---|---|---|---|
+| 30 min | **0.262** | 0.334 | 0.307 |
+| 1 h | **0.276** | 0.355 | 0.358 |
+| 2 h | **0.284** | 0.367 | 0.399 |
+
+The previous model lost to the naive forecast at 30 min and drew almost no red. That is why the map
+used to show "as now".
+
+### 6. 3-week forecast ("typical week")
+
+A nightly check runs on a 10% sample of segments, comparing hourly forecasts with reality.
+
+| Days ahead | MAE 3-week forecast | MAE "same as a week ago" | Jam F1, forecast / week ago |
+|---|---|---|---|
+| 1–3 | **0.200–0.205** | 0.221 | 0.45–0.47 / 0.48 |
+| 4–6 | **0.197–0.200** | 0.211–0.221 | 0.46 / 0.47–0.48 |
+| 7–9 | 0.214–0.227 | **0.199–0.207** | 0.38–0.41 / 0.45–0.47 |
+
+Up to 6 days ahead it is 7–10% more accurate than "a week ago". From day 7 it is not, but only 3–5
+days of checks exist for those leads. "A week ago" is better at catching single jams.
+
+### 7. Where the model is still weak
+
+- **When a segment really is congested** (score ≥ 5.5), the regressor underestimates it.
+  - MAE on those cases is 2.31 at 30 min against 2.08 for naive, and 2.43 against 2.37 at 1 h.
+  - From 1.5 h on it is better: 2.47 against 2.62, and 2.48 against 2.81.
+  - The jam lift and the classifier exist because of this.
+- **Red is still below reality**: 2.7–2.9% in rush hours against 3.6%. The lift is kept
+  conservative.
+- **Weather** is recorded only since 02.12, and only one confident **road closure** fell into the
+  data so far. The model cannot learn their effect yet; the closure features switch on
+  automatically at ≥ 5 closures.
 
 ### What made the difference (worth knowing for the defence)
 
