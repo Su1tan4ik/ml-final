@@ -389,10 +389,15 @@ map.on('load', async () => {
   map.addSource('hl', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
   map.addLayer({ id: 'hl', type: 'line', source: 'hl', paint: { 'line-color': '#ffffff', 'line-width': 7, 'line-opacity': .35 } });
   map.addSource('routes', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+  // dark casing under both routes so they stand out on any traffic colour
+  map.addLayer({ id: 'route-casing', type: 'line', source: 'routes', layout: { 'line-cap': 'round', 'line-join': 'round' },
+                 paint: { 'line-color': '#0b0f14', 'line-width': 10, 'line-opacity': .75 } });
   map.addLayer({ id: 'route-short', type: 'line', source: 'routes', filter: ['==', ['get', 'kind'], 'shortest'],
-                 paint: { 'line-color': '#bbbbbb', 'line-width': 5, 'line-opacity': .55, 'line-dasharray': [2, 1] } });
+                 layout: { 'line-join': 'round' },
+                 paint: { 'line-color': '#ffffff', 'line-width': 4, 'line-opacity': .95, 'line-dasharray': [1.6, 1.2] } });
   map.addLayer({ id: 'route-fast', type: 'line', source: 'routes', filter: ['==', ['get', 'kind'], 'fastest'],
-                 paint: { 'line-color': '#3d8bff', 'line-width': 5, 'line-opacity': .9 } });
+                 layout: { 'line-cap': 'round', 'line-join': 'round' },
+                 paint: { 'line-color': '#3d8bff', 'line-width': 5, 'line-opacity': .95, 'line-offset': 2 } });
   map.addSource('closures', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
   map.addLayer({ id: 'closures', type: 'line', source: 'closures',
                  paint: { 'line-color': '#ff3df5', 'line-width': ['interpolate', ['linear'], ['zoom'], 11, 2, 15, 6],
@@ -539,7 +544,9 @@ async function drawRoute() {
   $('route-info').innerHTML =
     `<div><span class="sw" style="background:#3d8bff"></span><b>быстрый с учётом пробок:</b> ${f.length_km} км · ${f.time_min} мин` +
     (f.time_min_hi - f.time_min_lo >= 0.5 ? ` <span class="muted">(от ${f.time_min_lo} до ${f.time_min_hi} мин)</span>` : '') + `</div>` +
-    `<div><span class="sw" style="background:#bbb"></span>кратчайший: ${s.length_km} км · ${s.time_min} мин</div>` +
+    (JSON.stringify(s.geometry) === JSON.stringify(f.geometry)
+      ? `<div class="muted">кратчайший маршрут совпадает с быстрым</div>`
+      : `<div><span class="sw" style="background:#fff;outline:2px solid #0b0f14"></span>кратчайший (белый пунктир): ${s.length_km} км · ${s.time_min} мин</div>`) +
     `<div class="muted">без пробок было бы ${f.time_free_min} мин · время по условным скоростям` +
     (d.source ? ` · ${d.source.kind === 'observed' ? 'по факту' : 'по прогнозу'} на ${local(d.ts)}` : '') +
     (d.closed_edges ? ` · объезд перекрытий (${d.closed_edges} участков)` : '') + `</div>`;

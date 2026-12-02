@@ -326,6 +326,28 @@ def test_incidents():
     print("ok: unusual jams — rule per segment and grouping of adjacent segments")
 
 
+def test_red_share():
+    """3-week forecast: a segment red on 3 of the last 4 Tuesdays at 18:00 has a mean that is only
+    orange, but its (recency-weighted, shrunk) red share is over 0.5, so it is shown red; a single
+    red Tuesday three weeks ago is not."""
+    from long_profile import fit_profile, fit_red_share, predict_hours, red_lift
+    slots = pd.date_range("2026-11-02 19:00", periods=48 * 28, freq="30min", tz="UTC")   # 4 weeks
+    S = np.full((3, len(slots)), 1.5, np.float32)
+    loc = slots + pd.Timedelta(hours=5)
+    tue18 = np.flatnonzero((loc.day_of_week == 1) & (loc.hour == 18))
+    weeks = np.asarray((loc[tue18] - loc[0]).days // 7)
+    S[0, tue18[np.isin(weeks, [1, 2, 3])]] = 8.0          # unit 0: red on the 3 most recent Tuesdays
+    S[1, tue18[weeks == 0]] = 8.0                          # unit 1: red on the oldest Tuesday only
+    asof = slots[-1]
+    P, R = fit_profile(S, slots, asof=asof), fit_red_share(S, slots, asof=asof)
+    start = pd.Timestamp("2026-12-01 13:00", tz="UTC")     # Tuesday 18:00 Almaty
+    F, Rh = predict_hours(P, start, 1)[:, 0], predict_hours(R, start, 1)[:, 0]
+    assert 3.5 < F[0] < 6.5 and Rh[0] >= 0.5 and Rh[1] < 0.5 and Rh[2] == 0
+    lifted = red_lift(F[:, None], Rh[:, None])[:, 0]
+    assert lifted[0] >= 6.5 and lifted[1] == F[1] and lifted[2] == F[2]
+    print(f"ok: 3-week forecast — mean {F[0]:.1f} (orange) but red share {Rh[0]:.2f} -> shown red")
+
+
 def test_weather_frame():
     """Real weather rows (float64 / Decimal from the DB) must fit the float32 frame."""
     from decimal import Decimal
@@ -404,6 +426,7 @@ if __name__ == "__main__" and "--db" not in __import__("sys").argv:
     test_weather_frame()
     test_interval()
     test_incidents()
+    test_red_share()
     test_directed_neighbours()
     test_closure_features()
     test_closure_gate()
