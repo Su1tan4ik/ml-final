@@ -8,107 +8,275 @@ app_port: 7860
 pinned: false
 ---
 
-# Almaty Traffic Congestion Prediction System
-
-**AI-Powered Traffic Congestion Prediction and Infrastructure Optimization**
+# Almaty Traffic: road-level congestion forecasting and routing
 
 Students: Demessinov Rakhymzhan (23B031273), Kuantayev Sultan (23B031521)
 
-## Quick Start
-
-```bash
-# 1. Install dependencies
-pip install -r requirements.txt
-
-# 2. Train models (generates plots + saves models)
-python train.py
-
-# 3. Run web application
-python app.py
-# Open http://localhost:8000
-```
-
-## Project Structure
-
-```
-├── train.py              # ML pipeline: train + evaluate + generate plots
-├── app.py                # FastAPI web server
-├── data.csv              # Preprocessed traffic dataset (231K rows, 2026-04-05 → 2026-06-12; 25 model features)
-├── requirements.txt      # Python dependencies
-├── models/               # Trained models + evaluation report
-│   ├── xgb_regressor.pkl
-│   ├── rf_regressor.pkl
-│   ├── xgb_classifier.pkl
-│   ├── report.json
-│   └── segments.csv
-├── static/plots/         # 12 visualization plots
-│   ├── 01_eda_overview.png
-│   ├── 02_temporal.png
-│   ├── ...
-│   └── 12_weather.png
-├── templates/
-│   └── index.html        # Frontend dashboard
-├── scraper/              # Data collection scripts
-│   ├── scraper.py
-│   ├── config.py
-│   ├── tiles.py
-│   ├── weather.py
-│   └── geocoder.py
-└── README.md
-```
-
-## System Architecture
-
-```
-Data Collection → Preprocessing → Feature Engineering → ML Models → API → Dashboard
-(Yandex tiles)    (HSV colors)     (24 features)        (XGBoost)    (FastAPI) (Leaflet+Chart.js)
-```
+A system that collects live traffic for **every street segment of Almaty** every 30 minutes,
+forecasts congestion **30 min, 1 h, 1.5 h and 2 h** and **3 weeks** ahead, plans **A → B routes around
+current and forecast jams and announced road closures**, and checks its own forecasts against
+what actually happened. It runs 24/7 on a server: collector, PostgreSQL/PostGIS/pgRouting,
+model retraining and the web dashboard.
 
 ## Results
 
-Out-of-time split (80/20), 410 active zones of 594 (zones with ≥99% free-flow observations or <50 observations in the train period are excluded; the selection uses the train period only).
+All numbers are from the running system: the model trained on 2026-12-02 16:24 UTC on all data
+collected so far (17.11 – 02.12, 737 half-hour snapshots, 103 401 segment × direction units, of
+which 59 400 are "active", not free 99% of the time). The test set is the **last 20% of the period**
+(29.11 19:00 – 02.12 21:00 Almaty, 7.76 million forecasts). The model never saw it. Scores are
+congestion points: 1.5 = free … 9.5 = standstill.
 
-| Model | MAE | R² | MAPE |
-|---|---|---|---|
-| Naive baseline (last value) | 0.0765 | 0.707 | 4.12% |
-| Random Forest | 0.0734 | 0.774 | 4.01% |
-| XGBoost | 0.0730 | 0.771 | 3.97% |
-| MLP Neural Net | 0.0808 | 0.757 | 4.46% |
+### 1. Short-term forecast, test set
 
-(Numbers from `models/report.json`.) XGBoost improves on the naive "traffic in 30 min = traffic now" baseline by ~5% MAE and +0.06 R². Traffic at this spatial scale is highly persistent, so autoregressive features dominate. The strongest non-lag feature is `slot_hist_mean`: the zone's mean score in the same half-hour slot over *previous* days (causal expanding mean).
+| Horizon | MAE model | MAE naive "as now" | MAE "typical for this time" | Gain vs naive | R² model / naive | RMSE model / naive |
+|---|---|---|---|---|---|---|
+| 30 min | **0.292** | 0.344 | 0.381 | −15% | 0.544 / 0.326 | 0.747 / 0.908 |
+| 1 h | **0.308** | 0.403 | 0.382 | −23% | 0.524 / 0.196 | 0.763 / 0.991 |
+| 1.5 h | **0.314** | 0.432 | 0.382 | −27% | 0.518 / 0.113 | 0.768 / 1.041 |
+| 2 h | **0.317** | 0.453 | 0.382 | −30% | 0.511 / 0.052 | 0.773 / 1.076 |
 
-> **Leakage fixes.** An earlier version reported R² ≈ 0.99 because `diff_1` included the current target. It was replaced with `diff_2` (lag_1 − lag_2). A second leak: missing lags were filled with the segment mean *including the current row*; they are now filled with the mean of past values only (`scripts/feature_engineering.py --rebuild-lags`).
+The model beats both baselines on every horizon. It is shown on the map only where it beats the
+naive forecast; it does on all four.
 
-**Classification (congested = score > 2.0, ~8% positive class).** No class re-weighting; the probability threshold is tuned for F1 on a time-ordered validation split (last 15% of train).
+### 2. Jam classifier: will the segment be congested (score ≥ 5.5, 2.6% of cases)?
 
-| Model | Accuracy | F1 | Precision | Recall | Threshold |
+| Horizon | F1 | Precision | Recall | ROC-AUC | F1 naive |
 |---|---|---|---|---|---|
-| Naive (congested now → congested in 30 min) | 94.8% | 0.69 | 0.73 | 0.66 | — |
-| XGBoost | 95.3% | **0.73** | 0.74 | 0.72 | 0.375 |
-| Random Forest | 95.1% | 0.73 | 0.71 | 0.75 | 0.325 |
+| 30 min | **0.560** | 0.514 | 0.613 | 0.967 | 0.483 |
+| 1 h | **0.531** | 0.474 | 0.604 | 0.961 | 0.419 |
+| 1.5 h | **0.517** | 0.448 | 0.612 | 0.959 | 0.366 |
+| 2 h | **0.513** | 0.446 | 0.603 | 0.958 | 0.333 |
 
-Accuracy is inflated by class imbalance; F1/precision are the meaningful metrics. `/api/predict` uses the XGBoost regressor + classifier with the tuned threshold.
+The probability threshold is tuned for F1 on the validation tail (0.225–0.275), never on the test set.
 
-**What-if analysis (model-based, associational — not causal).** Only exogenous inputs are changed; the current traffic state is kept fixed:
+### 3. Red (jam) segments on the map (score ≥ 6.5)
 
-| Scenario | Change in predicted score |
+A median model is cautious with rare, sharp jams. Where the jam classifier is confident, the map
+score is lifted to red (`jam_lift`).
+- The setting is chosen separately for **rush hours** and the rest of the time. Rush hours are
+  weekday hours with ≥ 1.5× the usual share of red, found from the data: 8–9 and 16–19 Almaty.
+- Each setting is picked on validation and switched on only if the test confirms it.
+- The validation tail is stretched back to hold two weekdays' rush hours: a weekend tail has none
+  to tune on.
+
+| Horizon | Red F1: without lift → with lift | Red F1 naive | Colour matches Yandex, model / naive | Red in rush hours: forecast → with lift (reality 3.6%) | MAE cost |
+|---|---|---|---|---|---|
+| 30 min | 0.300 → **0.386** | 0.375 | **87.0%** / 85.0% | 1.2% → 2.9% | +0.8% |
+| 1 h | 0.261 → **0.376** | 0.333 | **86.5%** / 82.6% | 1.0% → 2.8% | +0.7% |
+| 1.5 h | 0.238 → **0.368** | 0.290 | **86.3%** / 81.5% | 0.9% → 2.7% | +0.8% |
+| 2 h | 0.247 → **0.382** | 0.267 | **86.2%** / 80.8% | 0.9% → 2.7% | +1.1% |
+
+### 4. Live check: what the map showed against what Yandex showed later
+
+Every forecast is stored and compared with the snapshot taken at its target time. On the same
+segments, the naive forecast is the snapshot at the moment the forecast was made.
+- Period: 42 forecast runs, 01.12 20:30 – 02.12 17:00 UTC, about 2 million checks per horizon.
+- The 1.5 h horizon started at 17:00 UTC, so it has no checks yet.
+
+| Horizon | MAE model | MAE naive | Gain | Colour matches, model / naive |
+|---|---|---|---|---|
+| 30 min | **0.343** | 0.398 | −14% | **85.0%** / 83.0% |
+| 1 h | **0.369** | 0.479 | −23% | **84.0%** / 79.8% |
+| 2 h | **0.395** | 0.564 | −30% | **83.1%** / 76.8% |
+
+Morning rush (08:00–10:00 Almaty), MAE of the map before the change (01.12) and after it (02.12):
+0.48 → **0.38** (30 min), 0.59 → **0.40** (1 h), 0.52 → **0.41** (2 h).
+
+### 5. Previous model against the current one (same rows, test period ending 01.12)
+
+| Horizon | Current (change vs "as now", absolute error) | Previous (score, squared error) | Naive |
+|---|---|---|---|
+| 30 min | **0.262** | 0.334 | 0.307 |
+| 1 h | **0.276** | 0.355 | 0.358 |
+| 2 h | **0.284** | 0.367 | 0.399 |
+
+The previous model lost to the naive forecast at 30 min and drew almost no red. That is why the map
+used to show "as now".
+
+### 6. 3-week forecast ("typical week")
+
+A nightly check runs on a 10% sample of segments, comparing hourly forecasts with reality.
+
+| Days ahead | MAE 3-week forecast | MAE "same as a week ago" | Jam F1, forecast / week ago |
+|---|---|---|---|
+| 1–3 | **0.200–0.205** | 0.221 | 0.45–0.47 / 0.48 |
+| 4–6 | **0.197–0.200** | 0.211–0.221 | 0.46 / 0.47–0.48 |
+| 7–9 | 0.214–0.227 | **0.199–0.207** | 0.38–0.41 / 0.45–0.47 |
+
+Up to 6 days ahead it is 7–10% more accurate than "a week ago". From day 7 it is not, but only 3–5
+days of checks exist for those leads. "A week ago" is better at catching single jams.
+
+### 7. Where the model is still weak
+
+- **When a segment really is congested** (score ≥ 5.5), the regressor underestimates it.
+  - MAE on those cases is 2.31 at 30 min against 2.08 for naive, and 2.43 against 2.37 at 1 h.
+  - From 1.5 h on it is better: 2.47 against 2.62, and 2.48 against 2.81.
+  - The jam lift and the classifier exist because of this.
+- **Red is still below reality**: 2.7–2.9% in rush hours against 3.6%. The lift is kept
+  conservative.
+- **Weather** is recorded only since 02.12, and only one confident **road closure** fell into the
+  data so far. The model cannot learn their effect yet; the closure features switch on
+  automatically at ≥ 5 closures.
+
+### What made the difference (worth knowing for the defence)
+
+1. **Loss function = evaluation metric.** The first model was trained on squared error but judged
+   on MAE. It had a higher R² than "as now" (0.57 against 0.34) and still a *worse* MAE, so it was
+   never shown on the map. Road colours often stay the same between snapshots. A squared-error model
+   predicts the conditional **mean** and smears small changes over every segment. We switched to
+   **absolute error** (the **median**) and to predicting the **change relative to "as now"**. Where
+   nothing happens the model now keeps the current value, and it corrects only where it can.
+   Squared error alone, even with the residual target, gives 0.335 (no gain). The objective is what
+   mattered. We reproduced the effect on a synthetic city before deploying (`test_v2.py`).
+2. **Honest evaluation.**
+   - Out-of-time split by target time.
+   - "Active" segments selected on the train period only.
+   - Classifier threshold tuned on a validation tail, never on the test set.
+   - Missing values stay NaN; no leaky fills.
+   - A test that rewrites all data after the forecast moment with random values and checks that the
+     features do not change.
+   - The model is put on the map only for the horizons where it beat the naive forecast on its last
+     test. Otherwise the naive forecast is served (`predict_v2.choose`).
+3. **Yandex tiles use EPSG:3395, not Web Mercator.** Our first version (V1) computed tile indices
+   with the Web Mercator formula. Its data was therefore ~21 km north of where it was labelled
+   (northern outskirts instead of the centre). We found this by overlaying tiles on OpenStreetMap.
+   V2 does all tile maths in EPSG:3395 and matches OSM roads 1:1.
+
+## How it works
+
+```
+every 30 min (collector)                                      daily / on demand
+┌──────────────────────────────────────────────────────┐     ┌───────────────────────────────┐
+│ 2 226 Yandex traffic tiles, z16 (1.7 m/pixel)         │     │ train_v2: XGBoost per horizon │
+│  → pixel colour classes (vectorised numpy)            │     │  (change vs "as now", MAE)    │
+│  → each pixel → nearest OSM road edge + direction     │     │  + jam classifier             │
+│    (precomputed lookup, 25.5 M pixels)                │     │  + serving guard vs naive     │
+│  → score per (edge, direction) → PostgreSQL           │     │ recommend_v2: TreeSHAP        │
+│ weather (OpenWeatherMap)                              │     │ forecast_long: 3-week profile │
+│ predict_v2 → forecast +30/+60/+90/+120 min            │     │ closures: Telegram channel    │
+└──────────────────────────────────────────────────────┘     └───────────────────────────────┘
+                     │                                                    │
+                     ▼                                                    ▼
+      PostgreSQL 17 + PostGIS + pgRouting (road graph: 80 592 edges, 5 873 km)
+                     │
+                     ▼
+      FastAPI + MapLibre GL dashboard: map, forecasts, routing, forecast-vs-fact, closures
+```
+
+### Data
+
+- **Traffic:** collected since 2026-11-17, every 30 minutes without gaps. Each snapshot is
+  ~85 000 (segment, direction) rows, ~103 000 units in total, ~140 s per snapshot.
+  - Two directions of a road are drawn separately from z16 on. We read the side of the axis,
+    because Yandex draws traffic to the right of the direction of travel.
+  - Snapshots with < 80% of tiles fetched are excluded from training.
+- **Road graph:** OpenStreetMap, cut at intersections and into pieces ≤ 150 m.
+- **Weather:** OpenWeatherMap since 2026-12-02 (temperature, precipitation as model features).
+- **Road closures:** the city mobility office's public Telegram channel.
+  - A rule-based parser extracts the street, the "from … to …" section (cut on the road graph with
+    pgRouting), dates, daily time windows and the type (full / partial).
+  - Each closure gets a confidence, and a person can confirm or reject it in the dashboard.
+
+### Model features (per segment × direction)
+
+| Group | Features |
 |---|---|
-| Peak spreading: rush-hour observations re-timed to 14:00 | −2.6% |
-| Clear weather (no precipitation) | ≈0% |
-| Heavy rain (5 mm/h) | −0.2% (≈0: the model finds no rain effect on this data) |
-| Persistence: +20% congestion now | +10.4% → about half of a shock persists 30 min later |
+| Recent history | current score, lags 30–90 min, change, mean / std / max over 3 h |
+| Same time before | a day ago, a week ago, causal mean for this half-hour and day type |
+| Neighbours | mean / max of adjacent segments (sharing a node) now and 30 min ago |
+| Calendar | time of day (sin / cos), weekday, weekend, horizon |
+| Road | class, direction, one-way, lanes, length, location |
+| Weather | temperature, precipitation |
+| Closures | the segment / its neighbours are under an announced closure at the target time |
 
-Peak spreading changes only the clock features; `slot_hist_mean` (the zone's typical score for the *original* rush slot) is kept, so −2.6% is a lower bound of the time-of-day effect, not an estimate of what flexible hours would achieve.
+- **Closure features: causal and gated.** Only posts published before the forecast moment count.
+  The model starts using these features once the train period holds ≥ 5 closures. So far the
+  channel had only one high-confidence closure in the period, too little to learn from.
+- **On the map,** a segment under an announced full closure is drawn **grey** in every forecast
+  view, and routing avoids it.
 
-The dashboard map (`static/map_data.json`) and the hotspots table (`models/streets.csv`) are regenerated by `train.py` on every retrain.
+### Recommendations
 
-## API Endpoints
+For the 40 most congested streets, TreeSHAP contributions of the model are grouped. The structural
+part decides the type: time-of-day driven, neighbour spill-over (signal coordination), road capacity
+or weather.
 
-| Endpoint | Description |
-|----------|-------------|
-| `GET /` | Dashboard UI |
-| `GET /api/summary` | Dataset statistics |
-| `GET /api/segments` | All traffic zones for map |
-| `GET /api/hourly` | Hourly traffic patterns |
-| `GET /api/predict` | Real-time prediction |
-| `GET /api/report` | Model evaluation metrics |
+## Dashboard
+
+| Tab | What it shows |
+|---|---|
+| Map | live traffic or forecast by segment and direction; any date: past = what was, the next 2 h = the model's forecast, later = 3-week forecast; route A→B (shortest vs fastest with jams and closures); closures layer |
+| Forecast | a street's history, short-term and 3-week forecast, closures on it |
+| Check | forecast vs reality: by horizon, by street and hour, manual 2GIS checks |
+| Closures | parsed closures with confidence; confirm / reject |
+| Models | metrics, baselines, what is served on the map |
+| Recommendations | hotspot streets with SHAP-based type |
+| Data collection | snapshot health, timing |
+| Architecture | the pipeline |
+
+On the map, for any **past** hour you can switch between "what Yandex showed" and "our forecast
+made 30 min / 1 h / 1.5 h / 2 h / weeks before". Tick "show forecast error" to colour segments by
+(forecast − reality).
+
+## Running it
+
+```bash
+docker compose up -d db                                         # PostgreSQL + PostGIS + pgRouting (local)
+pip install -r requirements-v2.txt
+python scripts/v2/download_osm_roads.py --out data/osm/almaty_roads.geojson   # OSM roads (Overpass)
+python scripts/v2/build_graph.py && python scripts/v2/pixel_map.py
+python scripts/v2/load_graph_db.py
+python scripts/v2/scraper_v2.py                                 # one snapshot
+python scripts/v2/train_v2.py --days 28 --compare               # needs ~7+ days of snapshots
+python scripts/v2/predict_v2.py
+cd scripts/v2 && uvicorn api:app --port 8002                    # dashboard: http://localhost:8002
+```
+
+- **Server:** `docker compose --profile server up -d --build` adds the `api` and `collector`
+  containers. `collector` runs `scrape_loop.sh`: snapshot → forecast → retraining → 3-week forecast
+  → closures. See [docs/DEPLOY_V2.md](docs/DEPLOY_V2.md).
+- **Tests:** `cd scripts/v2 && python test_v2.py` runs the offline checks: no leakage, live
+  features = training features, serving guard, closures, the synthetic "sticky" city. Add `--db` for
+  end-to-end against a separate test database.
+
+## Repository
+
+```
+scripts/v2/            V2 (current)
+  scraper_v2.py          tiles → (edge, direction) scores → PostgreSQL; weather
+  pixel_map.py           precomputed pixel → road edge / direction lookup (EPSG:3395)
+  build_graph.py         OSM ways → routable graph (intersections, ≤150 m pieces, lanes)
+  features_v2.py         features from a dense unit × slot matrix (+ neighbours, closures)
+  train_v2.py            training, baselines, serving guard, report.json
+  predict_v2.py          live forecasts every 30 min
+  forecast_long.py       3-week hourly forecast + nightly forecast-vs-fact evaluation
+  closures.py            Telegram road-closure parser
+  recommend_v2.py        SHAP-based street recommendations
+  api.py, web/index.html FastAPI + MapLibre dashboard
+  test_v2.py             offline / DB tests
+db/                    schema, routing functions, migrations
+deploy/, docker-compose.yml
+docs/V2_ROADMAP.md     full engineering log: decisions, experiments, metrics, incidents
+experiments/           V1 model comparison (RF / XGBoost / LightGBM / CatBoost, bootstrap CIs)
+train.py, app.py, scraper/   V1 (archived; git tag v1-tiles-z15)
+```
+
+## Limitations
+
+- **Yandex tiles.** The traffic source is the Yandex Maps traffic layer, used here for a study
+  project. Production use would need a licensed data source.
+- **Closures.** Closures are parsed with rules. Many get low confidence and are only shown, not
+  used for routing, until a person confirms them.
+- **Weather.** Weather history starts on 2026-12-02, so the weather effect cannot be estimated yet.
+- **Sharp jams.** Jams are still slightly under-represented: in rush hours about 2.7–2.9% red
+  against 3.6% in reality. The lift is kept deliberately conservative, so that a busier day does
+  not turn the map red by mistake.
+
+## V1 (archived)
+
+The first version averaged traffic over whole map tiles (~0.9–1.8 km) instead of roads. Its
+pipeline ran on GitHub Actions and the demo on Hugging Face Spaces.
+- Results after fixing two target leaks: XGBoost R² 0.77 against 0.71 for the naive forecast;
+  jam F1 0.73.
+- Because of the projection error above, its map was shifted ~21 km north.
+- Code is kept in `train.py`, `app.py`, `scraper/` and under the git tag `v1-tiles-z15`.

@@ -4,6 +4,15 @@ Offline checks for the V2 model code (no DB, no network):
   2. live forecasting (origin = last observed slot) builds the same features as training
   3. the map gets the model only where it beat the naive "as now" forecast
   4. end-to-end training on a synthetic city (rush hours + AR noise + missing values)
+  5. residual target: score = naive + model output in training AND serving; old models
+     without meta "target" are still read as absolute scores
+  7. jam lift: where the jam classifier is confident the map score is raised; chosen on
+     validation, stored in the classifier file, applied by predict_v2.serve_scores
+  8. road closures: features only from posts published by the origin time, daily / overnight
+     windows, neighbours; the model uses them only with enough closures in the train period
+  6. "sticky" city (the score often stays the same between slots, as on real roads): the
+     previous setup (absolute score, squared error) loses to naive on MAE while winning on R²
+     — what the server showed — and the new default (change vs naive, absolute error) beats it
 
     cd scripts/v2 && ../../venv/bin/python test_v2.py
 """
@@ -15,7 +24,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from features_v2 import FEATURES, SLOT_HIST_DAYS, Panel, _adjacency, _slot_hist, build_rows, extend
+from features_v2 import (FEATURES, FREE, SLOT_HIST_DAYS, TARGET_ABSOLUTE, TARGET_RESIDUAL, Panel, _adjacency,
+                         _slot_hist, build_rows, color_level, extend, jam_lift, model_score, naive_forecast)
 from train_v2 import run
 
 
@@ -23,7 +33,7 @@ def synthetic_panel(n_units=400, days=10, seed=0) -> Panel:
     rng = np.random.default_rng(seed)
     slots = pd.date_range("2026-11-04", periods=48 * days, freq="30min", tz="UTC")
     local_h = np.asarray((slots.hour + 5) % 24 + slots.minute / 60)
-    weekend = np.asarray((slots + pd.Timedelta(hours=5)).dayofweek >= 5)
+    weekend = np.asarray((slots + pd.Timedelta(hours=5)).day_of_week >= 5)
     rush = np.exp(-((local_h - 8.5) ** 2) / 0.8) + np.exp(-((local_h - 18.5) ** 2) / 1.2)
     rush = rush * np.where(weekend, 0.3, 1.0)
     intensity = rng.gamma(1.5, 2.0, n_units)
@@ -100,11 +110,247 @@ def test_training():
     print("ok: end-to-end training on synthetic data, model beats naive")
 
 
+def test_residual_score():
+    class Const:                                       # stands in for a trained regressor
+        def predict(self, X):
+            return np.full(len(X), 0.5)
+    X = pd.DataFrame({"cur": [3.0, np.nan, np.nan, 9.4], "slot_hist_mean": [5.0, 4.0, np.nan, 2.0]})
+    np.testing.assert_allclose(naive_forecast(X), [3.0, 4.0, FREE, 9.4])
+    np.testing.assert_allclose(model_score(Const(), X, ["cur"], TARGET_RESIDUAL), [3.5, 4.5, 2.0, 9.5])
+    np.testing.assert_allclose(model_score(Const(), X, ["cur"], TARGET_ABSOLUTE), [FREE] * 4)
+    # predict_v2 reads models trained before the change (no "target" in meta.json) as absolute
+    src = (Path(__file__).parent / "predict_v2.py").read_text()
+    assert 'meta.get("target", TARGET_ABSOLUTE)' in src and 'attr("target")' in src
+    print("ok: residual score = naive + model output (clipped); old models stay absolute")
+
+
+def sticky_panel(n_units=3000, days=3, seed=11, p_change=0.3) -> Panel:
+    """Synthetic city where a unit's score changes only in ~30% of slots (in steps of 0.5)
+    and otherwise repeats — like real Yandex colours, which mostly stay the same."""
+    p = synthetic_panel(n_units=n_units, days=days, seed=seed)
+    rng = np.random.default_rng(seed)
+    S = p.S.copy()
+    x = S[:, 0].copy()
+    for j in range(1, S.shape[1]):
+        v = p.S[:, j]
+        x = np.where((rng.random(n_units) < p_change) & ~np.isnan(v), np.round(v * 2) / 2, x)
+        S[:, j] = np.where(np.isnan(v), np.nan, x)
+    return Panel(S, p.units, p.slots, p.weather, p.adj)
+
+
+class _Booster:
+    def __init__(self, attrs):
+        self.attrs = attrs
+
+    def attr(self, k):
+        return self.attrs.get(k)
+
+
+class _FakeReg:                                        # stands in for a trained XGBRegressor
+    def __init__(self, out, attrs):
+        self.out, self.b = out, _Booster(attrs)
+
+    def predict(self, X):
+        return np.full(len(X), self.out)
+
+    def get_booster(self):
+        return self.b
+
+
+class _FakeCls(_FakeReg):
+    def predict_proba(self, X):
+        p = np.asarray(self.out, dtype=float)
+        return np.column_stack([1 - p, p])
+
+
+def test_jam_lift_serving():
+    from predict_v2 import serve_scores
+    np.testing.assert_array_equal(color_level([1.5, 2.5, 4.4, 4.5, 6.5, 8.4, 9.5]), [0, 1, 1, 2, 3, 3, 4])
+    np.testing.assert_allclose(jam_lift(np.array([2.0, 2.0, 7.0]), np.array([0.9, 0.2, 0.9]), 0.5, 6.5),
+                               [6.5, 2.0, 7.0])
+    X = pd.DataFrame({"cur": [2.0, 2.0, 3.0], "slot_hist_mean": [2.0, 2.0, 3.0]})
+    reg = _FakeReg(0.0, {"target": TARGET_RESIDUAL})
+    lift = {"jam_lift_threshold": "0.5", "jam_lift_level": "6.5"}
+    s, p, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, reg, _FakeCls([0.9, 0.1, 0.6], lift))
+    np.testing.assert_allclose(s, [6.5, 2.0, 6.5])         # target from the model file, lift applied
+    assert info == {"score": "xgboost", "target": TARGET_RESIDUAL, "p_congested": "xgboost",
+                    "jam_lift": {"threshold": 0.5, "level": 6.5, "group": "all"}}   # pre-split models
+    s, _, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, reg, _FakeCls([0.9, 0.1, 0.6], {}))
+    np.testing.assert_allclose(s, [2.0, 2.0, 3.0])
+    assert info["jam_lift"] is None                          # classifier without a lift: no change
+    s, p, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, None, _FakeCls([0.9, 0.1, 0.6], lift))
+    np.testing.assert_allclose(s, [2.0, 2.0, 3.0])          # naive score is never lifted
+    s, p, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, _FakeReg(1.0, {}), None)
+    np.testing.assert_allclose(s, [FREE] * 3)
+    np.testing.assert_allclose(p, [0, 0, 0])                 # old model (no target attr) read as absolute
+    # peak / off-peak settings, picked by the target time (Almaty = UTC+5; 02.12.2026 is a Wednesday)
+    import json
+    split = {"jam_lift": json.dumps({"peak_hours": [18], "peak": {"threshold": 0.5, "level": 7.5}, "offpeak": None})}
+    ts = lambda x: pd.Timestamp(x, tz="UTC")
+    s, _, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, reg, _FakeCls([0.9, 0.1, 0.6], split),
+                              target_ts=ts("2026-12-02 13:30"))   # 18:30 Almaty, weekday -> peak
+    np.testing.assert_allclose(s, [7.5, 2.0, 7.5])
+    assert info["jam_lift"] == {"threshold": 0.5, "level": 7.5, "group": "peak"}
+    for off in ("2026-12-02 03:00", "2026-12-05 13:30"):    # 08:00 weekday; 18:30 on a Saturday
+        s, _, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, reg, _FakeCls([0.9, 0.1, 0.6], split),
+                                  target_ts=ts(off))
+        np.testing.assert_allclose(s, [2.0, 2.0, 3.0])
+        assert info["jam_lift"] is None
+    print("ok: jam lift — only with a served model; peak / off-peak settings from the classifier file")
+
+
+def test_peak_hours():
+    """Rush hours are found from the training period: the synthetic city peaks at 08:30 and 18:30."""
+    from train_v2 import find_peak_hours
+    p = synthetic_panel(n_units=400, days=12)               # 04.11 (Wed) .. 15.11 (Sun)
+    peaks = find_peak_hours(p, np.ones(400, bool), 48 * 8)
+    assert 8 in peaks and 18 in peaks and 3 not in peaks and 13 not in peaks, peaks
+    from train_v2 import validation_cut
+    rows = pd.DataFrame({"t": np.arange(5, 48 * 12 - 1)})  # one row per origin
+    def val_peak_days(df, c):
+        loc = p.slots[0] + pd.to_timedelta((df["t"].values[c:] + 1) * 30, unit="min") + pd.Timedelta(hours=5)
+        pk = (loc.day_of_week < 5) & np.isin(loc.hour, peaks)
+        return len(set(loc[pk].date))
+    for end in (48 * 9 + 20, 48 * 11 + 14):                 # ends Fri 13.11 morning; ends Sun 15.11 (weekend tail)
+        df = rows[rows["t"] < end]
+        c = validation_cut(df, p, 1, peaks)
+        assert int(len(df) * 0.65) <= c <= int(len(df) * 0.85)   # never shorter, never over 35%
+        assert val_peak_days(df, c) >= 2, (end, c)          # two weekdays' rush hours are held out
+    print(f"ok: peak hours found from data: {peaks}; a weekend validation tail is stretched to weekday peaks")
+
+
+def _closure(units, posted, d1, d2=None, t1=None, t2=None):
+    from datetime import date, time as dtime
+    from features_v2 import Closure
+    tt = lambda x: dtime(*map(int, x.split(":"))) if x else None
+    return Closure(np.array(units), date.fromisoformat(d1), date.fromisoformat(d2) if d2 else None,
+                   tt(t1), tt(t2), pd.Timestamp(posted, tz="UTC"))
+
+
+def test_closure_features():
+    from features_v2 import CLOSURE_FEATURES, closure_active, closures_in
+    ts = lambda x: pd.Timestamp(x, tz="UTC")                # Almaty = UTC+5
+    night = _closure([0], "2026-11-01", "2026-11-05", "2026-11-06", "23:00", "06:00")
+    assert closure_active(night, ts("2026-11-05 19:00"))     # 00:00 Almaty on the 6th, window from the 5th
+    assert closure_active(night, ts("2026-11-07 00:30"))     # 05:30 Almaty on the 7th, window from the 6th
+    assert not closure_active(night, ts("2026-11-07 02:00")) # 07:00 Almaty
+    assert not closure_active(night, ts("2026-11-04 17:00")) # 22:00 Almaty on the 4th: before the dates
+    day = _closure([0], "2026-11-01", "2026-11-05")
+    assert closure_active(day, ts("2026-11-05 18:00")) and not closure_active(day, ts("2026-11-05 19:30"))
+
+    p = synthetic_panel(n_units=60, days=9)                 # slots from 2026-11-04 00:00 UTC
+    known = _closure([10, 11], "2026-11-05 00:00", "2026-11-06", "2026-11-06")       # posted before
+    late = _closure([30], "2026-11-06 06:00", "2026-11-06", "2026-11-06")           # posted after origin
+    pc = Panel(p.S, p.units, p.slots, p.weather, p.adj, [known, late])
+    t = 48 * 2 + 6                                          # origin 2026-11-06 03:00 UTC (08:00 Almaty)
+    X = build_rows(pc, 2, [t], with_target=False, hist=_slot_hist(p.S, p.slots))
+    assert set(X.loc[X["closed"] == 1, "unit"]) == {10, 11}  # unit 30's post is not known yet
+    assert X.loc[X["unit"] == 9, "nb_closed"].item() == 1 and X.loc[X["unit"] == 12, "nb_closed"].item() == 1
+    assert X.loc[X["unit"] == 30, "closed"].item() == 0
+    X2 = build_rows(pc, 2, [t + 8], with_target=False, hist=_slot_hist(p.S, p.slots))  # 07:00 UTC: known
+    assert X2.loc[X2["unit"] == 30, "closed"].item() == 1
+    plain = build_rows(p, 2, [t], with_target=False, hist=_slot_hist(p.S, p.slots))
+    pd.testing.assert_frame_equal(plain[FEATURES], X[FEATURES])   # other features unchanged
+    assert (plain[CLOSURE_FEATURES] == 0).all().all()               # no closures -> zeros
+    assert closures_in(pc, range(48 * 9)) == 2 and closures_in(p, range(48 * 9)) == 0
+    print("ok: closure features — causal (post time), day / overnight windows, neighbours")
+
+
+def test_closure_gate():
+    """Closure features join the model only with enough closures in the train period."""
+    import json
+    from features_v2 import CLOSURE_FEATURES
+    p = synthetic_panel(n_units=200, days=6, seed=4)
+    few = [_closure([i], "2026-11-01", "2026-11-05") for i in range(2)]
+    many = [_closure([i, i + 1], "2026-11-01", f"2026-11-0{5 + i % 3}") for i in range(0, 60, 6)]
+    for cl, used in ((few, False), (many, True)):
+        with tempfile.TemporaryDirectory() as d:
+            rep = run(Panel(p.S, p.units, p.slots, p.weather, p.adj, cl), [1], out=Path(d))
+            meta = json.load(open(Path(d) / "meta.json"))
+        assert rep["closure_features"]["used"] is used
+        assert all(f in meta["features"] for f in CLOSURE_FEATURES) is used
+    print("ok: closure features used only with >= 5 closures in the train period")
+
+
+def test_weather_frame():
+    """Real weather rows (float64 / Decimal from the DB) must fit the float32 frame."""
+    from decimal import Decimal
+    from features_v2 import weather_frame
+    slots = pd.date_range("2026-12-02 05:00", periods=8, freq="30min", tz="UTC")
+    obs = pd.DataFrame({"ts": [pd.Timestamp("2026-12-02 06:30", tz="UTC"), pd.Timestamp("2026-12-01", tz="UTC")],
+                        "temp_c": [9.32, 1.0], "precip_1h": [Decimal("0.25"), 0.0]})
+    w = weather_frame(slots, obs)
+    assert w["temp_c"].dtype == np.float32 and len(w) == len(slots)
+    assert np.isnan(w["temp_c"].iloc[2]) and abs(w["temp_c"].iloc[3] - 9.32) < 1e-5   # 06:30 = row 3
+    assert abs(w["temp_c"].iloc[5] - 9.32) < 1e-5 and np.isnan(w["temp_c"].iloc[6])   # ffill 2 slots
+    assert abs(w["precip_1h"].iloc[3] - 0.25) < 1e-6
+    assert weather_frame(slots, obs.iloc[:0])["temp_c"].isna().all()
+    print("ok: weather rows (float64 / Decimal) fit the float32 weather frame")
+
+
+def test_training_residual_vs_absolute():
+    """--compare trains the other setups on the same rows; meta.json records target/objective."""
+    import json
+    p = synthetic_panel(seed=3)
+    with tempfile.TemporaryDirectory() as d:
+        rep = run(p, [1], out=Path(d), compare=True)
+        r = rep["horizons"]["1"]["regression"]
+        meta = json.load(open(Path(d) / "meta.json"))
+        assert rep["target"] == meta["target"] == TARGET_RESIDUAL
+        assert rep["objective"] == meta["objective"] == "reg:absoluteerror"
+        assert set(r["variants"]) == {"residual_naive/reg:absoluteerror", "absolute/reg:squarederror",
+                                      "residual_naive/reg:squarederror"}
+        assert r["variants"]["residual_naive/reg:absoluteerror"] == r["xgboost"]
+        assert r["xgboost"]["mae"] < r["naive_now"]["mae"]
+        import xgboost as xgb                          # the saved model carries its own target
+        m = xgb.XGBRegressor()
+        m.load_model(Path(d) / "xgb_reg_h1.json")
+        assert m.get_booster().attr("target") == TARGET_RESIDUAL
+        assert m.get_booster().attr("objective") == "reg:absoluteerror"
+    print("ok: --compare reports the previous setup, meta.json records target + objective")
+
+
+def test_sticky_city():
+    """Reproduces the server problem and checks the fix (h=1: 30 min, h=4: 2 h)."""
+    with tempfile.TemporaryDirectory() as d:
+        rep = run(sticky_panel(), [1, 4], out=Path(d), compare=True)
+    for h, r in rep["horizons"].items():
+        v, nv = r["regression"]["variants"], r["regression"]["naive_now"]
+        new, old = v["residual_naive/reg:absoluteerror"], v["absolute/reg:squarederror"]
+        print(f"   sticky h={h}: MAE new {new['mae']} | previous {old['mae']} | naive {nv['mae']}"
+              f"   (R² new {new['r2']} | previous {old['r2']} | naive {nv['r2']})")
+        assert new["mae"] < nv["mae"], f"h={h}: new setup should beat naive on MAE"
+        assert new["mae"] < old["mae"], f"h={h}: new setup should beat the previous one on MAE"
+    h1 = rep["horizons"]["1"]["regression"]
+    old, nv = h1["variants"]["absolute/reg:squarederror"], h1["naive_now"]
+    assert old["mae"] > nv["mae"] and old["r2"] > nv["r2"], "sticky city should reproduce the server problem"
+    for h, r in rep["horizons"].items():
+        j = r["jam_lift"]
+        assert j is not None and "plain" in j["test"] and "naive_now" in j["test"]
+        pl, li = j["test"]["plain"], j["test"]["lifted"]
+        assert set(j["groups"]) == {"peak", "offpeak"}
+        if j["serve"]:
+            assert li["mae"] <= pl["mae"] * 1.02 and li["same_color"] >= pl["same_color"] - 0.01
+            assert any(g["serve"] for g in j["groups"].values())
+        print(f"   sticky h={h}: jam lift serve={j['serve']} peak hours {j['peak_hours']} | colour "
+              f"{pl['same_color']} -> {li['same_color']} | red F1 {pl['red_f1']} -> {li['red_f1']}"
+              f" | red forecast {pl['red_forecast']} -> {li['red_forecast']} (observed {pl['red_observed']})")
+    print("ok: sticky city — previous setup loses to naive on MAE (as on the server), new one wins")
+
+
 if __name__ == "__main__" and "--db" not in __import__("sys").argv:
     test_no_leakage()
     test_serving_matches_training()
     test_serving_choice()
     test_training()
+    test_residual_score()
+    test_training_residual_vs_absolute()
+    test_jam_lift_serving()
+    test_peak_hours()
+    test_weather_frame()
+    test_closure_features()
+    test_closure_gate()
+    test_sticky_city()
 
 
 def test_db_end_to_end():

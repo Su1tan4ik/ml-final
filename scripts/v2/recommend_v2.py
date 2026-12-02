@@ -49,6 +49,7 @@ GROUPS = {
     "road": ["highway", "dir", "oneway", "lanes", "length_m"],
     "location": ["lat", "lon"],   # shown, but not used to pick the type (place is not a cause)
     "weather": ["temp_c", "precip_1h"],
+    "closures": ["closed", "nb_closed"],   # announced road closures (only if the model uses them)
 }
 FEATURE_RU = {
     "cur": "балл сейчас", "lag_1": "балл 30 мин назад", "lag_2": "балл 1 ч назад", "lag_3": "балл 1.5 ч назад",
@@ -60,7 +61,7 @@ FEATURE_RU = {
     "dow": "день недели", "is_weekend": "выходной", "minutes_ahead": "горизонт прогноза",
     "highway": "класс дороги", "dir": "направление", "oneway": "односторонняя", "lanes": "число полос",
     "length_m": "длина участка", "lat": "широта", "lon": "долгота", "temp_c": "температура",
-    "precip_1h": "осадки",
+    "precip_1h": "осадки", "closed": "участок перекрыт", "nb_closed": "перекрыты соседние участки",
 }
 TYPES = {
     "traffic_light": ("🚦", "Координация светофоров на перекрёстках",
@@ -96,6 +97,7 @@ def main():
     t0 = time.time()
     meta = json.load(open(MODELS / "meta.json"))
     h = min(meta["horizons"])
+    feats = meta.get("features", FEATURES)      # closure features are in only if the model uses them
     reg = xgb.XGBRegressor()
     reg.load_model(MODELS / f"xgb_reg_h{h}.json")
     booster = reg.get_booster()
@@ -138,13 +140,13 @@ def main():
     pe = extend(p, h)                            # last origins: target slot inside the matrix
     hist = _slot_hist(pe.S, pe.slots)
     X = build_rows(pe, h, origins.tolist(), with_target=False, hist=hist, unit_mask=mask)
-    contrib = pd.DataFrame(np.zeros((0, len(FEATURES))), columns=FEATURES)
+    contrib = pd.DataFrame(np.zeros((0, len(feats))), columns=feats)
     if len(X):
         X = X.assign(name=u["name"].values[X["unit"].values])
         X = X.sample(frac=1.0, random_state=0)
         X = X[X.groupby("name").cumcount() < MAX_ROWS_PER_STREET]
-        c = booster.predict(xgb.DMatrix(X[FEATURES]), pred_contribs=True)[:, :-1]
-        contrib = pd.DataFrame(np.abs(c), columns=FEATURES).assign(name=X["name"].values)
+        c = booster.predict(xgb.DMatrix(X[feats]), pred_contribs=True)[:, :-1]
+        contrib = pd.DataFrame(np.abs(c), columns=feats).assign(name=X["name"].values)
 
     recs = []
     for rank, (name, s) in enumerate(top.iterrows(), 1):
@@ -163,8 +165,8 @@ def main():
                "edge_ids": su.sort_values("mean_score", ascending=False)["edge_id"].head(60).astype(int).tolist()}
         cs = contrib[contrib["name"] == name]
         if len(cs):
-            m = cs[FEATURES].mean()
-            full = {k: float(m[v].sum()) for k, v in GROUPS.items()}
+            m = cs[feats].mean()
+            full = {k: float(m.reindex(v, fill_value=0.0).sum()) for k, v in GROUPS.items()}
             tot = sum(full.values()) or 1.0
             struct = {k: v for k, v in full.items() if k not in ("history", "location")}
             stot = sum(struct.values()) or 1.0
@@ -186,7 +188,9 @@ def main():
 
     out = {"made_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
            "data": {"from": lo.isoformat(), "to": hi.isoformat(), "slots_with_data": int(len(have))},
-           "model_horizon": h, "method": "XGBoost pred_contribs (TreeSHAP), mean |SHAP| per group",
+           "model_horizon": h, "model_target": meta.get("target", "absolute"),
+           "method": "XGBoost pred_contribs (TreeSHAP), mean |SHAP| per group"
+                     + (" — explains the change vs the naive forecast" if meta.get("target") == "residual_naive" else ""),
            "groups": GROUPS, "types": {k: {"icon": v[0], "title": v[1]} for k, v in TYPES.items()},
            "recommendations": recs}
     json.dump(out, open(MODELS / "recommendations.json", "w"), ensure_ascii=False, indent=1)

@@ -6,6 +6,10 @@ Keeps FORECAST_KEEP_DAYS of history (for later evaluation of live forecasts).
 Per horizon the model is served only if it beat the naive "as now" forecast on the test
 period of its last training (report.json); otherwise the naive forecast is written.
 What was served goes to models_v2/serving.json (and /api/report).
+The regressor's output is turned into a score by features_v2.model_score according to
+the "target" stored in the model file itself (fallback: meta.json "target"; models trained before
+that change have neither and are read as absolute scores). Residual models add their output to
+the naive forecast.
 
     venv/bin/python scripts/v2/predict_v2.py            # origin = latest scraped slot
 """
@@ -22,7 +26,8 @@ import xgboost as xgb
 
 from common import ROOT
 from db import connect
-from features_v2 import FREE, SLOT_HIST_DAYS, _slot_hist, build_rows, extend, load_matrix, naive_forecast
+from features_v2 import (FREE, SLOT_HIST_DAYS, TARGET_ABSOLUTE, _slot_hist, build_rows, extend, jam_lift, lift_group,
+                         load_matrix, model_score, naive_forecast)
 
 MODELS = ROOT / "models_v2"
 HISTORY_DAYS = 8          # week_ago and slot_hist_mean (SLOT_HIST_DAYS) need 7 days + horizon
@@ -41,6 +46,35 @@ def choose(report: dict | None, h: int) -> tuple[bool, bool]:
     return use_reg, use_cls
 
 
+def serve_scores(X, features, meta_target, cong, reg=None, cls=None, target_ts=None):
+    """(score, p_congested, info) for one horizon from the models chosen for serving (None = naive).
+    The target and the jam lift are read from the model files themselves (set by train_v2); the
+    lift has separate settings for peak hours, picked by the target time."""
+    info = {"score": "naive_now", "target": None, "p_congested": "naive_now", "jam_lift": None}
+    if reg is not None:
+        target = reg.get_booster().attr("target") or meta_target
+        score = model_score(reg, X, features, target)
+        info.update(score="xgboost", target=target)
+    else:
+        score = np.clip(naive_forecast(X), FREE, 9.5)
+    if cls is not None:
+        p_cong = cls.predict_proba(X[features])[:, 1]
+        info["p_congested"] = "xgboost"
+        b, params, group = cls.get_booster(), None, "all"
+        if b.attr("jam_lift"):
+            jl = json.loads(b.attr("jam_lift"))
+            group = lift_group(target_ts, jl.get("peak_hours", [])) if target_ts is not None else "offpeak"
+            params = jl.get(group)
+        elif b.attr("jam_lift_threshold") and b.attr("jam_lift_level"):   # models before the peak split
+            params = {"threshold": float(b.attr("jam_lift_threshold")), "level": float(b.attr("jam_lift_level"))}
+        if reg is not None and params:           # lift was tuned on the model score, not on naive
+            score = jam_lift(score, p_cong, params["threshold"], params["level"])
+            info["jam_lift"] = {**params, "group": group}
+    else:                                        # 0/1: congested by the served score
+        p_cong = (score >= cong).astype(float)
+    return score, p_cong, info
+
+
 def main():
     t0 = time.time()
     if not (MODELS / "meta.json").exists():
@@ -52,6 +86,7 @@ def main():
     rep_f = MODELS / "report.json"
     report = json.load(open(rep_f)) if rep_f.exists() else None
     cong = float(meta.get("congested_score", 5.5))
+    target = meta.get("target", TARGET_ABSOLUTE)
     with connect() as conn:
         hi = conn.execute("SELECT max(ts) FROM traffic_obs").fetchone()[0]
         panel = load_matrix(conn, hi - timedelta(days=HISTORY_DAYS), hi)
@@ -72,20 +107,15 @@ def main():
             continue
         use_reg, use_cls = choose(report, h)
         use_cls = use_cls and str(h) in meta.get("thresholds", {}) and (MODELS / f"xgb_cls_h{h}.json").exists()
+        reg = cls = None
         if use_reg:
             reg = xgb.XGBRegressor()
             reg.load_model(MODELS / f"xgb_reg_h{h}.json")
-            score = np.clip(reg.predict(X[meta["features"]]), FREE, 9.5)
-        else:
-            score = np.clip(naive_forecast(X), FREE, 9.5)
         if use_cls:
             cls = xgb.XGBClassifier()
             cls.load_model(MODELS / f"xgb_cls_h{h}.json")
-            p_cong = cls.predict_proba(X[meta["features"]])[:, 1]
-        else:                                    # 0/1: congested by the served score
-            p_cong = (score >= cong).astype(float)
-        served[str(h)] = {"score": "xgboost" if use_reg else "naive_now",
-                          "p_congested": "xgboost" if use_cls else "naive_now"}
+        score, p_cong, served[str(h)] = serve_scores(X, meta["features"], target, cong, reg, cls,
+                                                     target_ts=hi + timedelta(minutes=30 * h))
         u = panel.units.iloc[X["unit"].values]
         rows.append(pd.DataFrame({"made_at": hi, "target_ts": hi + timedelta(minutes=30 * h),
                                   "edge_id": u["edge_id"].values, "dir": u["dir"].values,
@@ -106,7 +136,8 @@ def main():
         json.dump({"made_at": hi.isoformat(), "horizons": served}, f, indent=2)
     os.replace(tmp, MODELS / "serving.json")
     print(f"forecast from {hi:%Y-%m-%d %H:%M} UTC: {len(df):,} rows, horizons {meta['horizons']}, "
-          f"served: " + ", ".join(f"h{h}={v['score']}" for h, v in served.items())
+          f"served: " + ", ".join(f"h{h}={v['score']}" + (f"+lift:{v['jam_lift']['group']}" if v.get("jam_lift") else "")
+                                  for h, v in served.items())
           + f", {time.time() - t0:.1f}s")
 
 
