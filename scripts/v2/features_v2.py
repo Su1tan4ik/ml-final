@@ -36,6 +36,10 @@ FEATURES = [
     "day_ago", "week_ago", "slot_hist_mean", "slot_hist_n",
     # neighbours (edges sharing a node) at origin t
     "nb_mean", "nb_max", "nb_mean_lag_1",
+    # (direction-aware / 2-hop neighbour features were tried on 2026-12-02 — downstream / upstream
+    #  mean and max, their change, neighbours' change, 2 intersections away: A/B on the same split
+    #  gave MAE 0.2922 vs 0.2920 at 30 min and 0.3164 vs 0.3164 at 2 h, so they are not used.
+    #  _directed / _hop2 stay for the graph neural network experiment, gnn_v2.py)
     # calendar of the target slot (Almaty local time)
     "hour_sin", "hour_cos", "dow", "is_weekend", "minutes_ahead",
     # static road attributes
@@ -194,6 +198,38 @@ def weather_frame(slots: pd.DatetimeIndex, weather: pd.DataFrame) -> pd.DataFram
     return w.ffill(limit=2).reset_index(drop=True)
 
 
+def _directed(units: pd.DataFrame) -> tuple[sp.csr_matrix, sp.csr_matrix]:
+    """(down, up) unit x unit 0/1 matrices. A unit travels source->target (dir +1, or dir 0 on a
+    one-way edge), target->source (dir -1), or either way (dir 0 on a two-way edge: direction not
+    separable in the pixels). down[u, v] = v starts where u ends; up[u, v] = v ends where u starts;
+    the unit's own edge (U-turn) is excluded."""
+    n = len(units)
+    d, ow = units["dir"].values, units["oneway"].fillna(0).values.astype(bool)
+    s, t, e = units["source"].values, units["target"].values, units["edge_id"].values
+    fwd, rev = (d == 1) | ((d == 0) & ow), d == -1
+    both = (d == 0) & ~ow
+    trips = pd.concat([
+        pd.DataFrame({"u": np.flatnonzero(fwd | both), "start": s[fwd | both], "end": t[fwd | both]}),
+        pd.DataFrame({"u": np.flatnonzero(rev | both), "start": t[rev | both], "end": s[rev | both]})])
+    trips["edge"] = e[trips["u"].values]
+
+    def pairs(a, b):
+        m = trips[["u", a, "edge"]].merge(trips[["u", b, "edge"]], left_on=a, right_on=b, suffixes=("", "_v"))
+        m = m[m["edge"] != m["edge_v"]].drop_duplicates(["u", "u_v"])
+        return sp.csr_matrix((np.ones(len(m), np.float32), (m["u"], m["u_v"])), shape=(n, n))
+    return pairs("end", "start"), pairs("start", "end")
+
+
+def _hop2(adj: sp.csr_matrix) -> sp.csr_matrix:
+    """Units exactly two intersections away (neighbours of neighbours, not neighbours, not self)."""
+    a = (adj > 0).astype(np.float32)
+    a2 = ((a @ a) > 0).astype(np.float32)
+    a2 = a2 - a2.multiply(a)
+    a2.setdiag(0)
+    a2.eliminate_zeros()
+    return a2.tocsr()
+
+
 def _adjacency(units: pd.DataFrame) -> sp.csr_matrix:
     """Units are neighbours if their edges share a node (excluding the unit itself)."""
     n = len(units)
@@ -274,6 +310,17 @@ def model_score(reg, df: pd.DataFrame, features: list[str], target: str) -> np.n
     """Score forecast of a trained regressor — the ONE place where the model output is turned
     into a score, shared by training (evaluation) and predict_v2 (serving)."""
     return np.clip(target_base(df, target) + reg.predict(df[features]), FREE, 9.5)
+
+
+def interval_bounds(qmod, df: pd.DataFrame, features: list[str]) -> tuple[np.ndarray, np.ndarray]:
+    """90% prediction interval of the score from the quantile model (xgb_q_h*.json): its 5% / 95%
+    quantiles of the change vs naive, widened by the conformal offset stored in the model file."""
+    b = qmod.get_booster()
+    qhat = float(b.attr("conformal_qhat") or 0.0)
+    base = naive_forecast(df).astype(np.float64)
+    q = np.asarray(qmod.predict(df[features])).reshape(len(df), -1)
+    lo, hi = base + q[:, 0] - qhat, base + q[:, -1] + qhat
+    return np.clip(np.minimum(lo, hi), FREE, 9.5), np.clip(np.maximum(lo, hi), FREE, 9.5)
 
 
 # Map colours (api.py LEVELS / _level and the map's scoreColor): green < 2.5 <= yellow < 4.5 <=

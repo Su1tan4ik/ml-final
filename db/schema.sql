@@ -77,6 +77,8 @@ CREATE TABLE forecast (
     dir       smallint NOT NULL,
     score     real NOT NULL,
     p_congested real,
+    score_lo  real,          -- 90% prediction interval (train_v2.fit_interval), NULL if not served
+    score_hi  real,
     PRIMARY KEY (target_ts, edge_id, dir, made_at)
 );
 -- "latest forecast" lookups (max(made_at), WHERE made_at = ...) and the 14-day cleanup in
@@ -89,3 +91,19 @@ SELECT DISTINCT ON (edge_id, dir) ts, edge_id, dir, score, n_px
 FROM traffic_obs
 WHERE ts > now() - interval '2 hours'
 ORDER BY edge_id, dir, ts DESC;
+
+-- unusual jams (scripts/v2/incidents.py)
+CREATE TABLE IF NOT EXISTS incident (
+    id        serial PRIMARY KEY,
+    ts        timestamptz NOT NULL,           -- snapshot where it was seen
+    edge_ids  integer[] NOT NULL,
+    length_m  real,
+    street    text,
+    lat       double precision,
+    lon       double precision,
+    obs       real,                           -- mean observed score of the episode
+    forecast  real,                           -- mean forecast made 30 min before
+    created_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (ts, edge_ids)
+);
+CREATE INDEX IF NOT EXISTS incident_ts ON incident (ts);

@@ -272,6 +272,60 @@ def test_closure_gate():
     print("ok: closure features used only with >= 5 closures in the train period")
 
 
+def test_directed_neighbours():
+    """Road 1 -> 2 -> 3 -> 4: edge 10 = 1-2 (both directions seen), 11 = 2-3 (both), 12 = 3-4 one-way."""
+    from features_v2 import _directed, _hop2
+    units = pd.DataFrame({"edge_id": [10, 10, 11, 11, 12], "dir": [1, -1, 1, -1, 0],
+                          "source": [1, 1, 2, 2, 3], "target": [2, 2, 3, 3, 4], "oneway": [0, 0, 0, 0, 1]})
+    down, up = _directed(units)
+    D = lambda u: set(down[u].indices)
+    U = lambda u: set(up[u].indices)
+    assert D(0) == {2} and U(0) == set()          # 1->2 flows into 2->3; nothing enters at node 1
+    assert D(2) == {4} and U(2) == {0}            # 2->3 flows into one-way 3->4; fed by 1->2
+    assert D(3) == {1} and U(3) == set()          # 3->2 flows into 2->1 (the one-way 3->4 cannot feed it)
+    assert D(4) == set() and U(4) == {2}          # one-way 3->4: fed by 2->3 only, own edge never counts
+    adj = _adjacency(units.assign(dir=0))
+    h2 = _hop2(adj)
+    assert set(h2[0].indices) == {4} and 2 not in set(h2[0].indices)   # edge 12 is two junctions from edge 10
+    print("ok: downstream / upstream neighbours follow the direction of travel; 2-hop ring")
+
+
+def test_interval():
+    """90% interval: quantile model + conformal offset from the model file; coverage on synthetic test."""
+    from features_v2 import interval_bounds
+
+    class _Q(_FakeReg):
+        def predict(self, X):
+            return np.column_stack([np.full(len(X), -0.5), np.full(len(X), 1.0)])
+    X = pd.DataFrame({"cur": [3.0, np.nan, 9.0], "slot_hist_mean": [3.0, 4.0, 9.0]})
+    lo, hi = interval_bounds(_Q(0, {"conformal_qhat": "0.25"}), X, ["cur"])
+    np.testing.assert_allclose(lo, [2.25, 3.25, 8.25])
+    np.testing.assert_allclose(hi, [4.25, 5.25, 9.5])           # clipped to the scale
+    p = sticky_panel(n_units=1500)
+    with tempfile.TemporaryDirectory() as d:
+        rep = run(p, [1], out=Path(d))
+        iv = rep["horizons"]["1"]["interval"]
+        cov = iv["test"]["all"]["coverage"]
+        assert 0.85 <= cov <= 0.97, iv                         # conformal: ~90% on held-out time
+        assert iv["serve"] == (Path(d) / "xgb_q_h1.json").exists()
+    print(f"ok: 90% interval — conformal offset from the model file; synthetic test coverage {cov}, "
+          f"mean width {iv['test']['all']['mean_width']}")
+
+
+def test_incidents():
+    """Unusual jams: far above the forecast and its interval, not red at this time on most days."""
+    from incidents import episodes, flag_units
+    df = pd.DataFrame({"obs": [8.0, 8.0, 8.0, 8.0, 6.0, 8.0],
+                       "fc": [3.0, 6.0, 3.0, 3.0, 2.0, 3.0],
+                       "hi": [np.nan, np.nan, 8.5, 5.0, np.nan, 5.0],
+                       "red_days": [0, 0, 0, 3, 0, np.nan]})
+    # ok | jump too small | inside the interval | everyday jam | not red | no history = not recurrent
+    np.testing.assert_array_equal(flag_units(df), [True, False, False, False, False, True])
+    edges = pd.DataFrame({"edge_id": [1, 2, 3, 4], "source": [10, 11, 20, 12], "target": [11, 12, 21, 13]})
+    assert sorted(episodes(edges)) == [[1, 2, 4], [3]]   # 1-2-4 share nodes, 3 is elsewhere
+    print("ok: unusual jams — rule per segment and grouping of adjacent segments")
+
+
 def test_weather_frame():
     """Real weather rows (float64 / Decimal from the DB) must fit the float32 frame."""
     from decimal import Decimal
@@ -348,6 +402,9 @@ if __name__ == "__main__" and "--db" not in __import__("sys").argv:
     test_jam_lift_serving()
     test_peak_hours()
     test_weather_frame()
+    test_interval()
+    test_incidents()
+    test_directed_neighbours()
     test_closure_features()
     test_closure_gate()
     test_sticky_city()

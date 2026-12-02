@@ -44,7 +44,8 @@ from sklearn.metrics import (f1_score, mean_absolute_error, mean_squared_error, 
 from common import ROOT
 from db import connect
 from features_v2 import (CLOSURE_FEATURES, FEATURES, FREE, GOOD_SLOT_SHARE, TARGET_ABSOLUTE, TARGET_RESIDUAL, _slot_hist,
-                         build_rows, closures_in, color_level, jam_lift, lift_group, load_matrix, model_score, naive_forecast,
+                         build_rows, closures_in, color_level, interval_bounds, jam_lift, lift_group, load_matrix,
+                         model_score, naive_forecast,
                          target_base)
 
 OUT = ROOT / "models_v2"
@@ -59,7 +60,7 @@ MIN_UNIT_OBS = 10
 MIN_SLOTS = 4            # below this nothing can be split into train/test at all
 MAX_TRAIN_ROWS = 4_000_000
 
-REG_PARAMS = dict(n_estimators=600, max_depth=8, learning_rate=0.06, subsample=0.8,
+REG_PARAMS = dict(n_estimators=1500, max_depth=8, learning_rate=0.06, subsample=0.8,
                   colsample_bytree=0.8, min_child_weight=5, tree_method="hist",
                   early_stopping_rounds=40, n_jobs=-1)
 CLS_PARAMS = dict(REG_PARAMS, eval_metric="aucpr")   # classifier: default logistic objective
@@ -224,6 +225,38 @@ def fit_regressor(fit, val, target, objective=OBJECTIVE, feats=FEATURES):
     return reg
 
 
+QUANTILES = (0.05, 0.95)
+INTERVAL_COVERAGE = 0.90
+
+
+def fit_interval(fit, val, feats):
+    """Quantile XGBoost for the 5% / 95% change vs naive + split-conformal offset from the
+    validation tail (CQR): the interval [lo - qhat, hi + qhat] covers ~90% of validation targets
+    by construction; the test coverage is reported honestly."""
+    qm = xgb.XGBRegressor(**dict(REG_PARAMS, objective="reg:quantileerror",
+                                 quantile_alpha=np.array(QUANTILES)))
+    qm.fit(fit[feats], fit["y"] - naive_forecast(fit), eval_set=[(val[feats], val["y"] - naive_forecast(val))],
+           verbose=False)
+    base = naive_forecast(val).astype(np.float64)
+    q = np.asarray(qm.predict(val[feats])).reshape(len(val), -1)
+    y = val["y"].values
+    err = np.maximum(base + q[:, 0] - y, y - base - q[:, -1])     # > 0 = target outside the raw band
+    n = len(err)
+    qhat = float(np.quantile(err, min(1.0, np.ceil((n + 1) * INTERVAL_COVERAGE) / n)))
+    qm.get_booster().set_attr(conformal_qhat=str(max(qhat, 0.0)), target=TARGET_RESIDUAL,
+                              quantiles=json.dumps(list(QUANTILES)))
+    return qm
+
+
+def interval_metrics(y, lo, hi, mask=None):
+    m = np.ones(len(y), bool) if mask is None else mask
+    if not m.any():
+        return None
+    inside = (y[m] >= lo[m] - 1e-6) & (y[m] <= hi[m] + 1e-6)
+    return {"coverage": round(float(inside.mean()), 4), "mean_width": round(float((hi[m] - lo[m]).mean()), 3),
+            "median_width": round(float(np.median(hi[m] - lo[m])), 3), "n": int(m.sum())}
+
+
 def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_RESIDUAL, objective=OBJECTIVE,
         compare=False):
     t0 = time.time()
@@ -367,6 +400,19 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
             res_h["classification"] = None
             print(f"h={h}: too few congested examples for a classifier")
 
+        # 90% prediction interval (quantile model + conformal offset); served if test coverage is sane
+        qm = fit_interval(fit, val, feats)
+        lo, hi = interval_bounds(qm, test, feats)
+        res_h["interval"] = {"target_coverage": INTERVAL_COVERAGE, "quantiles": list(QUANTILES),
+                             "conformal_qhat": round(float(qm.get_booster().attr("conformal_qhat")), 4),
+                             "test": {"all": interval_metrics(y, lo, hi),
+                                      "congested_targets": interval_metrics(y, lo, hi, cong),
+                                      "changed_targets": interval_metrics(y, lo, hi, np.abs(y - naive) >= 0.5)}}
+        cov = res_h["interval"]["test"]["all"]["coverage"]
+        res_h["interval"]["serve"] = bool(0.85 <= cov <= 0.97)
+        if res_h["interval"]["serve"]:
+            qm.save_model(out / f"xgb_q_h{h}.json")
+
         imp = pd.Series(reg.get_booster().get_score(importance_type="gain")).reindex(feats).fillna(0)
         res_h["feature_gain_share"] = (imp / imp.sum()).round(4).sort_values(ascending=False).head(12).to_dict()
         reg.save_model(out / f"xgb_reg_h{h}.json")
@@ -378,6 +424,9 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
               + (f" | F1 {c['xgboost']['f1']} vs naive {c['naive_now']['f1']} (thr {c['threshold']})" if c else "")
               + ("".join(f" | {k}: MAE {v['mae']}" for k, v in r["variants"].items()) if compare else "")
               + _lift_note(res_h.get("jam_lift"))
+              + (lambda iv: f" | 90% interval: coverage {iv['test']['all']['coverage']}, mean width "
+                 f"{iv['test']['all']['mean_width']} (changed targets: {(iv['test']['changed_targets'] or {}).get('coverage')})"
+                 f" serve={iv['serve']}")(res_h["interval"])
               + f" | {time.time() - th:.0f}s")
 
     units = panel.units[["edge_id", "dir"]].assign(active=active)
