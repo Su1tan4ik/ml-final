@@ -33,7 +33,7 @@ def synthetic_panel(n_units=400, days=10, seed=0) -> Panel:
     rng = np.random.default_rng(seed)
     slots = pd.date_range("2026-11-04", periods=48 * days, freq="30min", tz="UTC")
     local_h = np.asarray((slots.hour + 5) % 24 + slots.minute / 60)
-    weekend = np.asarray((slots + pd.Timedelta(hours=5)).dayofweek >= 5)
+    weekend = np.asarray((slots + pd.Timedelta(hours=5)).day_of_week >= 5)
     rush = np.exp(-((local_h - 8.5) ** 2) / 0.8) + np.exp(-((local_h - 18.5) ** 2) / 1.2)
     rush = rush * np.where(weekend, 0.3, 1.0)
     intensity = rng.gamma(1.5, 2.0, n_units)
@@ -202,10 +202,21 @@ def test_jam_lift_serving():
 def test_peak_hours():
     """Rush hours are found from the training period: the synthetic city peaks at 08:30 and 18:30."""
     from train_v2 import find_peak_hours
-    p = synthetic_panel(n_units=400, days=10)
+    p = synthetic_panel(n_units=400, days=12)               # 04.11 (Wed) .. 15.11 (Sun)
     peaks = find_peak_hours(p, np.ones(400, bool), 48 * 8)
     assert 8 in peaks and 18 in peaks and 3 not in peaks and 13 not in peaks, peaks
-    print(f"ok: peak hours found from data: {peaks}")
+    from train_v2 import validation_cut
+    rows = pd.DataFrame({"t": np.arange(5, 48 * 12 - 1)})  # one row per origin
+    def val_peak_days(df, c):
+        loc = p.slots[0] + pd.to_timedelta((df["t"].values[c:] + 1) * 30, unit="min") + pd.Timedelta(hours=5)
+        pk = (loc.day_of_week < 5) & np.isin(loc.hour, peaks)
+        return len(set(loc[pk].date))
+    for end in (48 * 9 + 20, 48 * 11 + 14):                 # ends Fri 13.11 morning; ends Sun 15.11 (weekend tail)
+        df = rows[rows["t"] < end]
+        c = validation_cut(df, p, 1, peaks)
+        assert int(len(df) * 0.65) <= c <= int(len(df) * 0.85)   # never shorter, never over 35%
+        assert val_peak_days(df, c) >= 2, (end, c)          # two weekdays' rush hours are held out
+    print(f"ok: peak hours found from data: {peaks}; a weekend validation tail is stretched to weekday peaks")
 
 
 def _closure(units, posted, d1, d2=None, t1=None, t2=None):

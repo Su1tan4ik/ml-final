@@ -13,7 +13,7 @@ pinned: false
 Students: Demessinov Rakhymzhan (23B031273), Kuantayev Sultan (23B031521)
 
 A system that collects live traffic for **every street segment of Almaty** every 30 minutes,
-forecasts congestion **30 min / 1 h / 2 h** and **3 weeks** ahead, plans **A → B routes around
+forecasts congestion **30 min, 1 h, 1.5 h and 2 h** and **3 weeks** ahead, plans **A → B routes around
 current and forecast jams and announced road closures**, and checks its own forecasts against
 what actually happened. It runs 24/7 on a server: collector, PostgreSQL/PostGIS/pgRouting,
 model retraining and the web dashboard.
@@ -32,16 +32,21 @@ segment × direction units). MAE in congestion points (scale 1.5 = free … 9.5 
 Jam classifier (score ≥ 5.5), F1: 0.55 / 0.52 / 0.50 against 0.46 / 0.40 / 0.31 for the naive
 forecast. The model beats the naive forecast by 15% / 23% / 29% and the previous version by ~22%.
 
-**Red (jam) segments on the map.** A median model is cautious with rare, sharp jams. It drew red
-on only 0.4–0.5% of segments, against 1.4% in reality. Where the jam classifier is confident, the
-map score is now lifted to red (`jam_lift`). Its threshold is chosen on validation and it is
-switched on only if the test confirms it.
+**Red (jam) segments on the map.** A median model is cautious with rare, sharp jams. In rush hours
+it drew red on about 1% of segments, against 3.6% in reality. Where the jam classifier is confident,
+the map score is now lifted to red (`jam_lift`).
+- The setting is chosen separately for **rush hours** and the rest of the time. Rush hours are
+  weekday hours with ≥ 1.5× the usual share of red, found from the data: 8–9 and 16–19 Almaty.
+- Each setting is chosen on validation and switched on only if the test confirms it.
+- The validation tail is stretched back to hold two weekdays' rush hours: a weekend tail has none
+  to tune on.
 
-| Horizon | Red F1 without lift → with lift | Naive "as now" | MAE cost |
-|---|---|---|---|
-| 30 min | 0.33 → **0.40** | 0.37 | +0.6% |
-| 1 h | 0.31 → **0.42** | 0.33 | +1.0% |
-| 2 h | 0.28 → **0.41** | 0.26 | +1.3% |
+| Horizon | Red F1 without lift → with lift | Naive "as now" | Red in rush hours, forecast (reality 3.6%) | MAE cost |
+|---|---|---|---|---|
+| 30 min | 0.30 → **0.39** | 0.37 | 1.2% → 2.9% | +0.8% |
+| 1 h | 0.26 → **0.38** | 0.33 | 1.0% → 2.8% | +0.7% |
+| 1.5 h | 0.24 → **0.37** | 0.29 | 0.9% → 2.7% | +0.8% |
+| 2 h | 0.25 → **0.38** | 0.27 | 0.9% → 2.7% | +1.1% |
 
 **Live check of what the map showed.** We compare stored forecasts with what Yandex later showed,
 city-wide. Morning rush, 08:00–10:00 Almaty, MAE of the forecast made 30 min / 1 h / 2 h ahead:
@@ -86,7 +91,7 @@ every 30 min (collector)                                      daily / on demand
 │    (precomputed lookup, 25.5 M pixels)                │     │  + serving guard vs naive     │
 │  → score per (edge, direction) → PostgreSQL           │     │ recommend_v2: TreeSHAP        │
 │ weather (OpenWeatherMap)                              │     │ forecast_long: 3-week profile │
-│ predict_v2 → forecast +30/+60/+120 min                │     │ closures: Telegram channel    │
+│ predict_v2 → forecast +30/+60/+90/+120 min            │     │ closures: Telegram channel    │
 └──────────────────────────────────────────────────────┘     └───────────────────────────────┘
                      │                                                    │
                      ▼                                                    ▼
@@ -138,7 +143,7 @@ or weather.
 
 | Tab | What it shows |
 |---|---|
-| Map | live traffic or forecast by segment and direction; any date: past = what was, future = 3-week forecast; route A→B (shortest vs fastest with jams and closures); closures layer |
+| Map | live traffic or forecast by segment and direction; any date: past = what was, the next 2 h = the model's forecast, later = 3-week forecast; route A→B (shortest vs fastest with jams and closures); closures layer |
 | Forecast | a street's history, short-term and 3-week forecast, closures on it |
 | Check | forecast vs reality: by horizon, by street and hour, manual 2GIS checks |
 | Closures | parsed closures with confidence; confirm / reject |
@@ -148,7 +153,7 @@ or weather.
 | Architecture | the pipeline |
 
 On the map, for any **past** hour you can switch between "what Yandex showed" and "our forecast
-made 30 min / 1 h / 2 h / weeks before". Tick "show forecast error" to colour segments by
+made 30 min / 1 h / 1.5 h / 2 h / weeks before". Tick "show forecast error" to colour segments by
 (forecast − reality).
 
 ## Running it
@@ -201,9 +206,9 @@ train.py, app.py, scraper/   V1 (archived; git tag v1-tiles-z15)
 - **Closures.** Closures are parsed with rules. Many get low confidence and are only shown, not
   used for routing, until a person confirms them.
 - **Weather.** Weather history starts on 2026-12-02, so the weather effect cannot be estimated yet.
-- **Sharp jams.** Jams are still slightly under-represented: about 1.0–1.4% red against 1.4% in
-  reality. The lift is kept deliberately conservative, so that a busier day does not turn the map
-  red by mistake.
+- **Sharp jams.** Jams are still slightly under-represented: in rush hours about 2.7–2.9% red
+  against 3.6% in reality. The lift is kept deliberately conservative, so that a busier day does
+  not turn the map red by mistake.
 
 ## V1 (archived)
 

@@ -50,6 +50,8 @@ from features_v2 import (CLOSURE_FEATURES, FEATURES, FREE, GOOD_SLOT_SHARE, TARG
 OUT = ROOT / "models_v2"
 TEST_SHARE = 0.2
 VAL_SHARE = 0.15
+VAL_PEAK_DAYS = 2        # the validation tail is stretched back to hold the peak hours of this many weekdays
+MAX_VAL_SHARE = 0.35     # ... but never beyond this share of the training rows
 CONGESTED = 5.5          # orange or worse
 FREE_BELOW = 2.5
 INACTIVE_FREE_SHARE = 0.99
@@ -157,13 +159,31 @@ def _lift_note(j):
     return out
 
 
+def validation_cut(df: pd.DataFrame, panel, h: int, peak_hours: list[int]) -> int:
+    """Row index where the validation tail starts (rows sorted by origin): the last VAL_SHARE of rows,
+    stretched back if needed so that it holds the peak hours of the last VAL_PEAK_DAYS weekdays
+    (a tail that falls on a weekend has none, and the peak jam lift could not be tuned). Never more
+    than MAX_VAL_SHARE; still a contiguous tail strictly before the test period."""
+    cut = int(len(df) * (1 - VAL_SHARE))
+    if not peak_hours or not len(df):
+        return cut
+    loc = panel.slots[0] + pd.to_timedelta((df["t"].values.astype(np.int64) + h) * 30, unit="min") + pd.Timedelta(hours=5)
+    pk = np.asarray(loc.day_of_week < 5) & np.isin(np.asarray(loc.hour), peak_hours)
+    days = pd.DatetimeIndex(loc[pk].normalize()).unique().sort_values()
+    if not len(days):
+        return cut
+    first = days[-min(VAL_PEAK_DAYS, len(days))]
+    start = int(np.argmax(pk & np.asarray(loc.normalize() >= first)))
+    return max(min(cut, start), int(len(df) * (1 - MAX_VAL_SHARE)))
+
+
 def find_peak_hours(panel, active, upto) -> list[int]:
     """Weekday hours (Almaty) whose share of red segments in slots [0, upto) is >= PEAK_FACTOR x the
     weekday average — the rush hours, found in the training period only."""
     S = panel.S[active][:, :upto]
     obs, red = (~np.isnan(S)).sum(0), (S >= RED).sum(0)          # NaN >= RED is False
     loc = panel.slots[:upto] + pd.Timedelta(hours=5)
-    hour, ok = np.asarray(loc.hour), np.asarray(loc.dayofweek < 5) & (obs > 0)
+    hour, ok = np.asarray(loc.hour), np.asarray(loc.day_of_week < 5) & (obs > 0)
     if not ok.any() or red[ok].sum() == 0:
         return []
     usual = red[ok].sum() / obs[ok].sum()
@@ -265,7 +285,7 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
             print(f"h={h}: too few rows (train {len(train)}, test {len(test)}), skip")
             continue
         train = train.sort_values("t", kind="stable")
-        cut = int(len(train) * (1 - VAL_SHARE))
+        cut = validation_cut(train, panel, h, peak_hours)
         fit, val = train.iloc[:cut], train.iloc[cut:]
 
         reg = fit_regressor(fit, val, target, objective, feats)
@@ -273,7 +293,9 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
         pred_val = model_score(reg, val, feats, target)
 
         ycls_fit, ycls_val = (fit["y"] >= CONGESTED).astype(int), (val["y"] >= CONGESTED).astype(int)
-        res_h = {"rows": {"train": len(fit), "val": len(val), "test": len(test), "sample_frac": round(frac, 3)}}
+        vfrom = panel.slots[0] + pd.Timedelta(minutes=30 * (int(val["t"].iloc[0]) + h)) if len(val) else None
+        res_h = {"rows": {"train": len(fit), "val": len(val), "test": len(test), "sample_frac": round(frac, 3),
+                          "val_from": vfrom.isoformat() if vfrom is not None else None}}
         y = test["y"].values
         naive = fallback(test)
         prof = test["slot_hist_mean"].fillna(test["cur"]).fillna(FREE).values
@@ -309,7 +331,7 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
             def is_peak(df):
                 tts = panel.slots[0] + pd.to_timedelta((df["t"].values.astype(np.int64) + h) * 30, unit="min")
                 loc = tts + pd.Timedelta(hours=5)
-                return np.asarray(loc.dayofweek < 5) & np.isin(np.asarray(loc.hour), peak_hours)
+                return np.asarray(loc.day_of_week < 5) & np.isin(np.asarray(loc.hour), peak_hours)
             pk_val, pk_test = is_peak(val), is_peak(test)
             yv = val["y"].values
             plain = map_metrics(y, pred)
