@@ -176,13 +176,22 @@ def load_matrix(conn, start: datetime, end: datetime, min_ok_share: float | None
 
     weather = _sql("SELECT ts, temp_c, precip_1h FROM weather_obs WHERE ts BETWEEN %(a)s AND %(b)s",
                           conn, params={"a": start, "b": end})
-    w = pd.DataFrame(index=slots, columns=["temp_c", "precip_1h"], dtype=np.float32)
-    if len(weather):
-        weather["ts"] = pd.to_datetime(weather["ts"], utc=True)
-        w.loc[weather["ts"], ["temp_c", "precip_1h"]] = weather[["temp_c", "precip_1h"]].values
-    w = w.ffill(limit=2).reset_index(drop=True)
+    w = weather_frame(slots, weather)
 
     return Panel(S, units, slots, w, _adjacency(units), load_closures(conn, units))
+
+
+def weather_frame(slots: pd.DatetimeIndex, weather: pd.DataFrame) -> pd.DataFrame:
+    """Weather per slot (row = slot position), gaps of up to 2 slots forward-filled. Values are cast
+    to float32 first: pandas refuses to put float64 values like 9.32 into a float32 column
+    (lossy setitem) — that broke live forecasting the moment weather started to arrive."""
+    w = pd.DataFrame(index=slots, columns=["temp_c", "precip_1h"], dtype=np.float32)
+    if len(weather):
+        ts = pd.to_datetime(weather["ts"], utc=True)
+        ok = ts.isin(slots).values
+        w.loc[ts[ok], ["temp_c", "precip_1h"]] = (
+            weather.loc[ok, ["temp_c", "precip_1h"]].astype(np.float64).values.astype(np.float32))
+    return w.ffill(limit=2).reset_index(drop=True)
 
 
 def _adjacency(units: pd.DataFrame) -> sp.csr_matrix:

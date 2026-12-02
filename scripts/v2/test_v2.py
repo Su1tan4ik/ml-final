@@ -239,6 +239,22 @@ def test_closure_gate():
     print("ok: closure features used only with >= 5 closures in the train period")
 
 
+def test_weather_frame():
+    """Real weather rows (float64 / Decimal from the DB) must fit the float32 frame."""
+    from decimal import Decimal
+    from features_v2 import weather_frame
+    slots = pd.date_range("2026-12-02 05:00", periods=8, freq="30min", tz="UTC")
+    obs = pd.DataFrame({"ts": [pd.Timestamp("2026-12-02 06:30", tz="UTC"), pd.Timestamp("2026-12-01", tz="UTC")],
+                        "temp_c": [9.32, 1.0], "precip_1h": [Decimal("0.25"), 0.0]})
+    w = weather_frame(slots, obs)
+    assert w["temp_c"].dtype == np.float32 and len(w) == len(slots)
+    assert np.isnan(w["temp_c"].iloc[2]) and abs(w["temp_c"].iloc[3] - 9.32) < 1e-5   # 06:30 = row 3
+    assert abs(w["temp_c"].iloc[5] - 9.32) < 1e-5 and np.isnan(w["temp_c"].iloc[6])   # ffill 2 slots
+    assert abs(w["precip_1h"].iloc[3] - 0.25) < 1e-6
+    assert weather_frame(slots, obs.iloc[:0])["temp_c"].isna().all()
+    print("ok: weather rows (float64 / Decimal) fit the float32 weather frame")
+
+
 def test_training_residual_vs_absolute():
     """--compare trains the other setups on the same rows; meta.json records target/objective."""
     import json
@@ -298,6 +314,7 @@ if __name__ == "__main__" and "--db" not in __import__("sys").argv:
     test_residual_score()
     test_training_residual_vs_absolute()
     test_jam_lift_serving()
+    test_weather_frame()
     test_closure_features()
     test_closure_gate()
     test_sticky_city()
