@@ -170,9 +170,10 @@ def _compare_map(cur, at: datetime, src: str) -> dict:
              'geometry', ST_AsGeoJSON(CASE WHEN j.dir = -1 THEN ST_Reverse(e.geom) ELSE e.geom END, 6)::json,
              'properties', json_build_object('edge_id', e.edge_id, 'dir', j.dir,
                            'score', round(j.score::numeric, 2), 'obs', round(j.obs::numeric, 2),
-                           'err', round((j.score - j.obs)::numeric, 2),
+                           'err', round((j.score - j.obs)::numeric, 2), 'closed', z.edge_id IS NOT NULL,
                            'name', e.name, 'highway', e.highway))), '[]'::json))
-        FROM j JOIN road_edge e USING (edge_id)""", {"slot": slot, "ts": desc["ts"], "desc": json.dumps(desc)})
+        FROM j JOIN road_edge e USING (edge_id) LEFT JOIN ({_closed_sql(slot)}) z ON z.edge_id = e.edge_id""",
+        {"slot": slot, "ts": desc["ts"], "desc": json.dumps(desc)})
     return cur.fetchone()[0]
 
 
@@ -184,20 +185,24 @@ def traffic(ts: datetime | None = None, h: int = Query(0, ge=0, le=12), at: date
             return _compare_map(cur, at, src)
         if at is not None:
             src, desc = _at_source(cur, at)
+            # forecasts: segments under an announced full closure at that hour are flagged (grey on the map)
+            closed = _closed_sql(datetime.fromisoformat(desc["ts"]) if desc["kind"] == "long_forecast" else None)
             cur.execute("""
                 SELECT json_build_object('type','FeatureCollection','ts',%s::text,'h',0,'source',%s::json,'features',
                        coalesce(json_agg(json_build_object(
                          'type','Feature',
                          'geometry', ST_AsGeoJSON(CASE WHEN o.dir = -1 THEN ST_Reverse(e.geom) ELSE e.geom END, 6)::json,
                          'properties', json_build_object('edge_id', e.edge_id, 'dir', o.dir,
-                                       'score', round(o.score::numeric, 2),
+                                       'score', round(o.score::numeric, 2), 'closed', z.edge_id IS NOT NULL,
                                        'name', e.name, 'highway', e.highway))), '[]'::json))
-                FROM (""" + src + """) o JOIN road_edge e USING (edge_id)""", (desc["ts"], json.dumps(desc)))
+                FROM (""" + src + """) o JOIN road_edge e USING (edge_id)
+                LEFT JOIN (""" + closed + """) z ON z.edge_id = e.edge_id""", (desc["ts"], json.dumps(desc)))
             return cur.fetchone()[0]
         ts = _slot(cur, ts, h)
         if ts is None:
             return {"type": "FeatureCollection", "features": [], "ts": None}
         src = _scores_sql(ts, h)
+        closed = _closed_sql(ts + timedelta(minutes=30 * h) if h > 0 else None)   # forecasts only
         # dir -1 geometry is reversed so the map can always draw the line to the RIGHT of travel
         cur.execute("""
             SELECT json_build_object('type','FeatureCollection','ts',%s::text,'h',%s,'features',
@@ -205,9 +210,10 @@ def traffic(ts: datetime | None = None, h: int = Query(0, ge=0, le=12), at: date
                      'type','Feature',
                      'geometry', ST_AsGeoJSON(CASE WHEN o.dir = -1 THEN ST_Reverse(e.geom) ELSE e.geom END, 6)::json,
                      'properties', json_build_object('edge_id', e.edge_id, 'dir', o.dir,
-                                   'score', round(o.score::numeric, 2),
+                                   'score', round(o.score::numeric, 2), 'closed', z.edge_id IS NOT NULL,
                                    'name', e.name, 'highway', e.highway))), '[]'::json))
-            FROM (""" + src + """) o JOIN road_edge e USING (edge_id)""", (ts, h))
+            FROM (""" + src + """) o JOIN road_edge e USING (edge_id)
+            LEFT JOIN (""" + closed + """) z ON z.edge_id = e.edge_id""", (ts, h))
         return cur.fetchone()[0]
 
 

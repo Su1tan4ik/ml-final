@@ -13,7 +13,7 @@ Main entry points:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time as dtime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -43,6 +43,12 @@ FEATURES = [
     # weather at origin
     "temp_c", "precip_1h",
 ]
+# Road closures from the city's Telegram channel (closures.py): the unit's own edge is closed at
+# the TARGET time / how many neighbouring units are. Only closures whose post was published by the
+# ORIGIN time count (no leakage). train_v2 uses them only once the training period holds enough
+# closures (MIN_CLOSURES_FOR_FEATURE); until then they stay out of the model.
+CLOSURE_FEATURES = ["closed", "nb_closed"]
+CLOSURE_MIN_CONF = 0.6     # = closures.ROUTING_MIN_CONF: the closures routing avoids and the map greys out
 
 
 @dataclass
@@ -52,6 +58,72 @@ class Panel:
     slots: pd.DatetimeIndex  # UTC, regular 30-min grid
     weather: pd.DataFrame    # indexed by slot position
     adj: sp.csr_matrix       # unit x unit neighbour matrix (0/1)
+    closures: list | None = None   # [Closure]: confident full closures mapped to unit rows
+
+
+@dataclass
+class Closure:
+    units: np.ndarray            # unit rows (all directions of the closed edges present in the panel)
+    starts_on: date | None
+    ends_on: date | None
+    time_from: dtime | None
+    time_to: dtime | None
+    known_at: pd.Timestamp       # UTC time the post was published
+
+
+def closure_active(c: Closure, ts: pd.Timestamp) -> bool:
+    """Same rule as api._active_closures_where: Almaty date within [starts_on, ends_on]; a daily
+    window, possibly over midnight (a night window that started the evening before counts)."""
+    if c.starts_on is None:
+        return False
+    loc = ts.tz_convert("UTC") + pd.Timedelta(hours=ALMATY_UTC_OFFSET)
+    d, tm, prev = loc.date(), loc.time(), loc.date() - timedelta(days=1)
+    end = c.ends_on or c.starts_on
+    in_d, in_prev = c.starts_on <= d <= end, c.starts_on <= prev <= end
+    if c.time_from is None:
+        return in_d
+    if c.time_to is None:
+        return False
+    if c.time_from < c.time_to:
+        return in_d and c.time_from <= tm < c.time_to
+    return (in_d and tm >= c.time_from) or (in_prev and tm < c.time_to)
+
+
+def closed_units(p: "Panel", origin: pd.Timestamp, target: pd.Timestamp) -> np.ndarray:
+    """0/1 per unit: closed at `target` by a closure already announced at `origin`."""
+    out = np.zeros(p.S.shape[0], np.float32)
+    for c in p.closures or []:
+        if c.known_at <= origin and closure_active(c, target):
+            out[c.units] = 1
+    return out
+
+
+def load_closures(conn, units: pd.DataFrame) -> list:
+    """Confident full closures (or confirmed by a person), not rejected, mapped to unit rows."""
+    if conn.execute("SELECT to_regclass('road_closure')").fetchone()[0] is None:
+        return []
+    rows = _sql(f"""SELECT c.edge_ids, c.starts_on, c.ends_on, c.time_from, c.time_to, p.posted_at
+                    FROM road_closure c JOIN closure_post p USING (source, post_id)
+                    WHERE c.kind = 'full' AND c.status <> 'rejected'
+                      AND (c.status = 'confirmed' OR c.confidence >= {CLOSURE_MIN_CONF})""", conn)
+    rows_of = pd.Series(np.arange(len(units)), index=units["edge_id"].values).groupby(level=0).agg(list)
+    out = []
+    for r in rows.itertuples(index=False):
+        u = [i for e in r.edge_ids if e in rows_of.index for i in rows_of[e]]
+        if u and r.posted_at is not None:
+            out.append(Closure(np.array(u), r.starts_on, r.ends_on, r.time_from, r.time_to,
+                               pd.Timestamp(r.posted_at).tz_convert("UTC")))
+    return out
+
+
+def closures_in(p: "Panel", target_idx) -> int:
+    """How many closures were active (and already announced) at any of these target slots."""
+    n = 0
+    for c in p.closures or []:
+        if any(c.known_at <= p.slots[0] + SLOT * int(j) and closure_active(c, p.slots[0] + SLOT * int(j))
+               for j in target_idx):
+            n += 1
+    return n
 
 
 def _sql(q, conn, params=None) -> pd.DataFrame:
@@ -110,7 +182,7 @@ def load_matrix(conn, start: datetime, end: datetime, min_ok_share: float | None
         w.loc[weather["ts"], ["temp_c", "precip_1h"]] = weather[["temp_c", "precip_1h"]].values
     w = w.ffill(limit=2).reset_index(drop=True)
 
-    return Panel(S, units, slots, w, _adjacency(units))
+    return Panel(S, units, slots, w, _adjacency(units), load_closures(conn, units))
 
 
 def _adjacency(units: pd.DataFrame) -> sp.csr_matrix:
@@ -195,6 +267,22 @@ def model_score(reg, df: pd.DataFrame, features: list[str], target: str) -> np.n
     return np.clip(target_base(df, target) + reg.predict(df[features]), FREE, 9.5)
 
 
+# Map colours (api.py LEVELS / _level and the map's scoreColor): green < 2.5 <= yellow < 4.5 <=
+# orange < 6.5 <= red < 8.5 <= dark red
+COLOR_BOUNDS = [2.5, 4.5, 6.5, 8.5]
+
+
+def color_level(score) -> np.ndarray:
+    """0..4 = green, yellow, orange, red, dark red — the colour a score gets on the map."""
+    return np.digitize(np.asarray(score, dtype=float), COLOR_BOUNDS)
+
+
+def jam_lift(score: np.ndarray, p_congested: np.ndarray, threshold: float, level: float) -> np.ndarray:
+    """The regressor (absolute error = median) is cautious with rare, sharp jams; where the jam
+    classifier is confident (p >= threshold) the score is raised to at least `level`."""
+    return np.where(p_congested >= threshold, np.maximum(score, level), score)
+
+
 def extend(p: Panel, k: int) -> Panel:
     """Append k empty future slots. Live forecasting builds features at the last observed
     slot for targets up to k slots ahead; without the padding the target slot is outside
@@ -203,7 +291,7 @@ def extend(p: Panel, k: int) -> Panel:
         return p
     S = np.hstack([p.S, np.full((p.S.shape[0], k), np.nan, np.float32)])
     slots = p.slots.append(pd.date_range(p.slots[-1] + SLOT, periods=k, freq="30min"))
-    return Panel(S, p.units, slots, p.weather, p.adj)
+    return Panel(S, p.units, slots, p.weather, p.adj, p.closures)
 
 
 def _nb(adj: sp.csr_matrix, x: np.ndarray):
@@ -255,6 +343,7 @@ def build_rows(p: Panel, h: int, t_idx, with_target: bool = True,
         nbm1, _ = _nb(p.adj, W[:, -2])
         ts_t = p.slots[0] + pd.Timedelta(minutes=30 * tgt)
         local = ts_t + pd.Timedelta(hours=ALMATY_UTC_OFFSET)
+        closed = closed_units(p, p.slots[0] + pd.Timedelta(minutes=30 * int(t)), ts_t)
         hour = local.hour + local.minute / 60
         in_range = 0 <= tgt < S.shape[1]
         f = pd.DataFrame({
@@ -274,6 +363,7 @@ def build_rows(p: Panel, h: int, t_idx, with_target: bool = True,
             "length_m": static["length_m"].values, "lat": static["lat"].values, "lon": static["lon"].values,
             "temp_c": p.weather["temp_c"].iloc[t] if t < len(p.weather) else np.nan,
             "precip_1h": p.weather["precip_1h"].iloc[t] if t < len(p.weather) else np.nan,
+            "closed": closed.astype(np.int8), "nb_closed": (p.adj @ closed).astype(np.float32),
         })
         f["unit"] = np.arange(n)
         f["t"] = t
@@ -281,7 +371,7 @@ def build_rows(p: Panel, h: int, t_idx, with_target: bool = True,
             f["y"] = y
         frames.append(f[keep])
     if not frames:
-        return pd.DataFrame(columns=FEATURES + ["unit", "t"] + (["y"] if with_target else []))
+        return pd.DataFrame(columns=FEATURES + CLOSURE_FEATURES + ["unit", "t"] + (["y"] if with_target else []))
     out = pd.concat(frames, ignore_index=True)
     # slot_hist_mean is the typical value for the target slot; when there is no history
     # yet, leave NaN (XGBoost handles missing natively — no leaky fill)

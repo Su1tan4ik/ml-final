@@ -43,8 +43,9 @@ from sklearn.metrics import (f1_score, mean_absolute_error, mean_squared_error, 
 
 from common import ROOT
 from db import connect
-from features_v2 import (FEATURES, FREE, GOOD_SLOT_SHARE, TARGET_ABSOLUTE, TARGET_RESIDUAL, _slot_hist,
-                         build_rows, load_matrix, model_score, naive_forecast, target_base)
+from features_v2 import (CLOSURE_FEATURES, FEATURES, FREE, GOOD_SLOT_SHARE, TARGET_ABSOLUTE, TARGET_RESIDUAL, _slot_hist,
+                         build_rows, closures_in, color_level, jam_lift, load_matrix, model_score, naive_forecast,
+                         target_base)
 
 OUT = ROOT / "models_v2"
 TEST_SHARE = 0.2
@@ -63,6 +64,15 @@ CLS_PARAMS = dict(REG_PARAMS, eval_metric="aucpr")   # classifier: default logis
 OBJECTIVE = "reg:absoluteerror"
 OBJECTIVES = ["reg:absoluteerror", "reg:squarederror", "reg:pseudohubererror"]
 PREVIOUS_SETUP = (TARGET_ABSOLUTE, "reg:squarederror")   # production before feat/residual-target
+RED = 6.5                 # map colour "red" and worse
+LIFT_THRESHOLDS = [0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+LIFT_LEVELS = [6.5, 7.5]          # lift to red: the colour the median regressor rarely reaches
+LIFT_MAX_MAE_LOSS = 0.02          # the lift may cost at most +2% MAE ...
+LIFT_MAX_COLOR_LOSS = 0.01        # ... and 1 pp of colour agreement with Yandex
+LIFT_MIN_RED_F1_GAIN = 0.02       # and must find red (jam) segments noticeably better
+LIFT_RED_RATE_CAP = 0.75          # on validation: at most 75% of the observed red share — margin for a
+                                  # busier test / live period, where the classifier is confident more often
+MIN_CLOSURES_FOR_FEATURE = 5      # closure features join the model once the train period has this many
 
 
 def reg_metrics(y, p):
@@ -122,11 +132,50 @@ def publish(stage, out):
     shutil.rmtree(stage, ignore_errors=True)
 
 
-def fit_regressor(fit, val, target, objective=OBJECTIVE):
+def map_metrics(y, score):
+    """How the forecast looks on the map against what Yandex showed (same as /api/traffic summary)."""
+    red_p, red_o = score >= RED, y >= RED
+    return {"mae": round(float(mean_absolute_error(y, score)), 4),
+            "same_color": round(float(np.mean(color_level(score) == color_level(y))), 4),
+            "red_forecast": round(float(red_p.mean()), 4), "red_observed": round(float(red_o.mean()), 4),
+            "red_f1": round(float(f1_score(red_o, red_p, zero_division=0)), 4)}
+
+
+def _lift_note(j):
+    if not j:
+        return ""
+    plain, lifted = j["test"]["plain"], j["test"].get("lifted", j["test"]["plain"])
+    return (f" | jam lift {j['threshold']}->{j['level']} serve={j['serve']}: colour {plain['same_color']} -> "
+            f"{lifted['same_color']}, red {plain['red_forecast']} -> {lifted['red_forecast']} "
+            f"(observed {plain['red_observed']}), MAE {plain['mae']} -> {lifted['mae']}")
+
+
+def lift_acceptable(plain: dict, lifted: dict) -> bool:
+    """The lift is worth it: red (jam) segments found clearly better at a small, bounded cost."""
+    return (lifted["red_f1"] >= plain["red_f1"] + LIFT_MIN_RED_F1_GAIN
+            and lifted["mae"] <= plain["mae"] * (1 + LIFT_MAX_MAE_LOSS)
+            and lifted["same_color"] >= plain["same_color"] - LIFT_MAX_COLOR_LOSS)
+
+
+def choose_jam_lift(y_val, score_val, p_val):
+    """(threshold, level) of jam_lift with the best red F1 on the validation tail among the
+    acceptable ones (lift_acceptable, red share capped), or None."""
+    plain = map_metrics(y_val, score_val)
+    best, best_f1 = None, -1.0
+    for t in LIFT_THRESHOLDS:
+        for level in LIFT_LEVELS:
+            m = map_metrics(y_val, jam_lift(score_val, p_val, t, level))
+            if (lift_acceptable(plain, m) and m["red_forecast"] <= LIFT_RED_RATE_CAP * m["red_observed"]
+                    and m["red_f1"] > best_f1):
+                best, best_f1 = (t, level), m["red_f1"]
+    return best
+
+
+def fit_regressor(fit, val, target, objective=OBJECTIVE, feats=FEATURES):
     """XGBoost regressor on `target` (absolute score or change vs naive); early stopping on val."""
     reg = xgb.XGBRegressor(**REG_PARAMS, objective=objective)
-    reg.fit(fit[FEATURES], fit["y"] - target_base(fit, target),
-            eval_set=[(val[FEATURES], val["y"] - target_base(val, target))], verbose=False)
+    reg.fit(fit[feats], fit["y"] - target_base(fit, target),
+            eval_set=[(val[feats], val["y"] - target_base(val, target))], verbose=False)
     # the target travels inside the model file: predict_v2 trusts it over meta.json, so a model
     # swapped in by a training that finishes while a forecast runs is still read correctly
     reg.get_booster().set_attr(target=target, objective=objective)
@@ -159,6 +208,11 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
     print(f"active units (train period): {active.sum():,} / {len(active):,}")
 
     hist = _slot_hist(S, panel.slots)
+    # closure features only when the train period holds enough closures to learn from
+    n_cl = closures_in(panel, range(split))
+    feats = FEATURES + CLOSURE_FEATURES if n_cl >= MIN_CLOSURES_FOR_FEATURE else list(FEATURES)
+    print(f"closures active in the train period: {n_cl} -> closure features "
+          + ("ON" if feats != FEATURES else f"off (need >= {MIN_CLOSURES_FOR_FEATURE})"))
     out.mkdir(parents=True, exist_ok=True)
     report = {"trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
               "data": {"from": lo.isoformat(), "to": hi.isoformat(), "slots": int(T),
@@ -166,7 +220,10 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
                        "active_units": int(active.sum()), "test_from": str(panel.slots[split]),
                        "hours_covered": round(float(have.sum()) / 2, 1), "min_unit_obs": int(min_obs),
                        "small_data": bool(have.sum() < 48 * 7)},
-              "congested_score": CONGESTED, "target": target, "objective": objective, "horizons": {}}
+              "congested_score": CONGESTED, "target": target, "objective": objective,
+              "closure_features": {"used": feats != FEATURES, "closures_in_train": n_cl,
+                                   "min_closures": MIN_CLOSURES_FOR_FEATURE},
+              "horizons": {}}
 
     for h in horizons:
         th = time.time()
@@ -186,8 +243,9 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
         cut = int(len(train) * (1 - VAL_SHARE))
         fit, val = train.iloc[:cut], train.iloc[cut:]
 
-        reg = fit_regressor(fit, val, target, objective)
-        pred = model_score(reg, test, FEATURES, target)
+        reg = fit_regressor(fit, val, target, objective, feats)
+        pred = model_score(reg, test, feats, target)
+        pred_val = model_score(reg, val, feats, target)
 
         ycls_fit, ycls_val = (fit["y"] >= CONGESTED).astype(int), (val["y"] >= CONGESTED).astype(int)
         res_h = {"rows": {"train": len(fit), "val": len(val), "test": len(test), "sample_frac": round(frac, 3)}}
@@ -205,26 +263,41 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
             variants = {f"{target}/{objective}": res_h["regression"]["xgboost"]}
             for tg, ob in (PREVIOUS_SETUP, (TARGET_RESIDUAL, "reg:squarederror")):
                 if (tg, ob) != (target, objective):
-                    alt = fit_regressor(fit, val, tg, ob)
-                    variants[f"{tg}/{ob}"] = reg_metrics(y, model_score(alt, test, FEATURES, tg))
+                    alt = fit_regressor(fit, val, tg, ob, feats)
+                    variants[f"{tg}/{ob}"] = reg_metrics(y, model_score(alt, test, feats, tg))
             res_h["regression"]["variants"] = variants
 
         if ycls_fit.sum() >= 20 and ycls_val.sum() >= 5:
             cls = xgb.XGBClassifier(**CLS_PARAMS)
-            cls.fit(fit[FEATURES], ycls_fit, eval_set=[(val[FEATURES], ycls_val)], verbose=False)
-            pv = cls.predict_proba(val[FEATURES])[:, 1]
+            cls.fit(fit[feats], ycls_fit, eval_set=[(val[feats], ycls_val)], verbose=False)
+            pv = cls.predict_proba(val[feats])[:, 1]
             grid = np.arange(0.1, 0.91, 0.025)
             thr = float(grid[np.argmax([f1_score(ycls_val, pv >= g, zero_division=0) for g in grid])])
-            pt = cls.predict_proba(test[FEATURES])[:, 1]
+            pt = cls.predict_proba(test[feats])[:, 1]
             res_h["classification"] = {"threshold": round(thr, 3),
                                        "xgboost": cls_metrics(cong.astype(int), pt >= thr, pt),
                                        "naive_now": cls_metrics(cong.astype(int), naive >= CONGESTED)}
+            # jam lift: chosen on validation; served only if it is acceptable on TEST as well
+            # (red F1 up, bounded MAE / colour cost) and still beats the naive forecast on MAE
+            lift = choose_jam_lift(val["y"].values, pred_val, pv)
+            plain = map_metrics(y, pred)
+            jl = {"threshold": None, "level": None, "serve": False, "test": {"plain": plain}}
+            if lift:
+                t, level = lift
+                lifted = map_metrics(y, jam_lift(pred, pt, t, level))
+                serve = (lift_acceptable(plain, lifted)
+                         and lifted["mae"] < res_h["regression"]["naive_now"]["mae"])
+                jl.update(threshold=t, level=level, serve=bool(serve), test={"plain": plain, "lifted": lifted})
+                if serve:        # travels with the classifier file (same race-free idea as the target)
+                    cls.get_booster().set_attr(jam_lift_threshold=str(t), jam_lift_level=str(level))
+            jl["test"]["naive_now"] = map_metrics(y, naive)
+            res_h["jam_lift"] = jl
             cls.save_model(out / f"xgb_cls_h{h}.json")
         else:
             res_h["classification"] = None
             print(f"h={h}: too few congested examples for a classifier")
 
-        imp = pd.Series(reg.get_booster().get_score(importance_type="gain")).reindex(FEATURES).fillna(0)
+        imp = pd.Series(reg.get_booster().get_score(importance_type="gain")).reindex(feats).fillna(0)
         res_h["feature_gain_share"] = (imp / imp.sum()).round(4).sort_values(ascending=False).head(12).to_dict()
         reg.save_model(out / f"xgb_reg_h{h}.json")
         report["horizons"][str(h)] = res_h
@@ -234,11 +307,12 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
               f"vs profile {r['time_profile']['mae']} | R2 {r['xgboost']['r2']} vs {r['naive_now']['r2']}"
               + (f" | F1 {c['xgboost']['f1']} vs naive {c['naive_now']['f1']} (thr {c['threshold']})" if c else "")
               + ("".join(f" | {k}: MAE {v['mae']}" for k, v in r["variants"].items()) if compare else "")
+              + _lift_note(res_h.get("jam_lift"))
               + f" | {time.time() - th:.0f}s")
 
     units = panel.units[["edge_id", "dir"]].assign(active=active)
     units.to_csv(out / "active_units.csv", index=False)
-    json.dump({"features": FEATURES, "congested_score": CONGESTED, "free_score": FREE, "target": target, "objective": objective,
+    json.dump({"features": feats, "congested_score": CONGESTED, "free_score": FREE, "target": target, "objective": objective,
                "thresholds": {h: v["classification"]["threshold"]
                               for h, v in report["horizons"].items() if v.get("classification")},
                "horizons": [int(h) for h in report["horizons"]]},

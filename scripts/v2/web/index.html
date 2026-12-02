@@ -116,6 +116,7 @@
       <span style="background:var(--g)"></span>свободно <span style="background:var(--y)"></span>
       <span style="background:var(--o)"></span><span style="background:var(--r)"></span>
       <span style="background:var(--dr)"></span>пробка
+      <span style="background:#8a8a8a;margin-left:8px"></span>перекрыто
     </div>
     <div class="legend" id="legend-err" style="margin-top:6px;display:none;line-height:1.7">
       <span style="background:#1d4ed8"></span><span style="background:#60a5fa"></span>на деле хуже прогноза<br>
@@ -353,7 +354,9 @@ const map = new maplibregl.Map({
               tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}'] } },
     layers: [{ id: 'base', type: 'raster', source: 'base' }] }
 });
-const scoreColor = ['step', ['get', 'score'], '#3cb44b', 2.5, '#f0c828', 4.5, '#f0821e', 6.5, '#dc2828', 8.5, '#780000'];
+// forecast on a segment under an announced full closure: grey (no through traffic expected)
+const scoreColor = ['case', ['==', ['get', 'closed'], true], '#8a8a8a',
+  ['step', ['get', 'score'], '#3cb44b', 2.5, '#f0c828', 4.5, '#f0821e', 6.5, '#dc2828', 8.5, '#780000']];
 // error = forecast - observed: blue = it was worse than forecast, purple = forecast was too pessimistic
 const errColor = ['case', ['==', ['typeof', ['get', 'err']], 'number'],
   ['step', ['get', 'err'], '#1d4ed8', -2, '#60a5fa', -1, '#3cb44b', 1, '#d8b4fe', 2, '#9333ea'], '#555555'];
@@ -485,6 +488,7 @@ map.on('click', async e => {
         (p.obs == null ? '<span class="muted">нет</span>' : `<b style="color:${scoreCol(p.obs)}">${p.obs}</b> · ошибка ${p.err > 0 ? '+' : ''}${p.err}`) +
         ` <span class="muted">(${local(TRAFFIC.ts)})</span>`
       : `балл <b style="color:${scoreCol(p.score)}">${p.score}</b>${AT() ? ` (${TRAFFIC.source.kind === 'observed' ? 'было' : 'прогноз'} на ${local(TRAFFIC.ts)})` : H() ? ` (прогноз +${30 * H()} мин)` : ''}`) +
+    (p.closed === true ? `<br><b>⛔ участок перекрыт</b> <span class="muted">(объявление в Telegram) — проезда в это время не ожидается, маршрут его объезжает</span>` : '') +
     (p.name ? `<br><a onclick='openStreet(${JSON.stringify(p.name)})'>история и прогноз улицы →</a>` : '')).addTo(map);
 });
 

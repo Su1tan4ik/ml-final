@@ -6,6 +6,10 @@ Offline checks for the V2 model code (no DB, no network):
   4. end-to-end training on a synthetic city (rush hours + AR noise + missing values)
   5. residual target: score = naive + model output in training AND serving; old models
      without meta "target" are still read as absolute scores
+  7. jam lift: where the jam classifier is confident the map score is raised; chosen on
+     validation, stored in the classifier file, applied by predict_v2.serve_scores
+  8. road closures: features only from posts published by the origin time, daily / overnight
+     windows, neighbours; the model uses them only with enough closures in the train period
   6. "sticky" city (the score often stays the same between slots, as on real roads): the
      previous setup (absolute score, squared error) loses to naive on MAE while winning on R²
      — what the server showed — and the new default (change vs naive, absolute error) beats it
@@ -21,7 +25,7 @@ import numpy as np
 import pandas as pd
 
 from features_v2 import (FEATURES, FREE, SLOT_HIST_DAYS, TARGET_ABSOLUTE, TARGET_RESIDUAL, Panel, _adjacency,
-                         _slot_hist, build_rows, extend, model_score, naive_forecast)
+                         _slot_hist, build_rows, color_level, extend, jam_lift, model_score, naive_forecast)
 from train_v2 import run
 
 
@@ -134,6 +138,107 @@ def sticky_panel(n_units=3000, days=3, seed=11, p_change=0.3) -> Panel:
     return Panel(S, p.units, p.slots, p.weather, p.adj)
 
 
+class _Booster:
+    def __init__(self, attrs):
+        self.attrs = attrs
+
+    def attr(self, k):
+        return self.attrs.get(k)
+
+
+class _FakeReg:                                        # stands in for a trained XGBRegressor
+    def __init__(self, out, attrs):
+        self.out, self.b = out, _Booster(attrs)
+
+    def predict(self, X):
+        return np.full(len(X), self.out)
+
+    def get_booster(self):
+        return self.b
+
+
+class _FakeCls(_FakeReg):
+    def predict_proba(self, X):
+        p = np.asarray(self.out, dtype=float)
+        return np.column_stack([1 - p, p])
+
+
+def test_jam_lift_serving():
+    from predict_v2 import serve_scores
+    np.testing.assert_array_equal(color_level([1.5, 2.5, 4.4, 4.5, 6.5, 8.4, 9.5]), [0, 1, 1, 2, 3, 3, 4])
+    np.testing.assert_allclose(jam_lift(np.array([2.0, 2.0, 7.0]), np.array([0.9, 0.2, 0.9]), 0.5, 6.5),
+                               [6.5, 2.0, 7.0])
+    X = pd.DataFrame({"cur": [2.0, 2.0, 3.0], "slot_hist_mean": [2.0, 2.0, 3.0]})
+    reg = _FakeReg(0.0, {"target": TARGET_RESIDUAL})
+    lift = {"jam_lift_threshold": "0.5", "jam_lift_level": "6.5"}
+    s, p, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, reg, _FakeCls([0.9, 0.1, 0.6], lift))
+    np.testing.assert_allclose(s, [6.5, 2.0, 6.5])         # target from the model file, lift applied
+    assert info == {"score": "xgboost", "target": TARGET_RESIDUAL, "p_congested": "xgboost",
+                    "jam_lift": {"threshold": 0.5, "level": 6.5}}
+    s, _, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, reg, _FakeCls([0.9, 0.1, 0.6], {}))
+    np.testing.assert_allclose(s, [2.0, 2.0, 3.0])
+    assert info["jam_lift"] is None                          # classifier without a lift: no change
+    s, p, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, None, _FakeCls([0.9, 0.1, 0.6], lift))
+    np.testing.assert_allclose(s, [2.0, 2.0, 3.0])          # naive score is never lifted
+    s, p, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, _FakeReg(1.0, {}), None)
+    np.testing.assert_allclose(s, [FREE] * 3)
+    np.testing.assert_allclose(p, [0, 0, 0])                 # old model (no target attr) read as absolute
+    print("ok: jam lift — applied only with a served model and a lift stored in the classifier file")
+
+
+def _closure(units, posted, d1, d2=None, t1=None, t2=None):
+    from datetime import date, time as dtime
+    from features_v2 import Closure
+    tt = lambda x: dtime(*map(int, x.split(":"))) if x else None
+    return Closure(np.array(units), date.fromisoformat(d1), date.fromisoformat(d2) if d2 else None,
+                   tt(t1), tt(t2), pd.Timestamp(posted, tz="UTC"))
+
+
+def test_closure_features():
+    from features_v2 import CLOSURE_FEATURES, closure_active, closures_in
+    ts = lambda x: pd.Timestamp(x, tz="UTC")                # Almaty = UTC+5
+    night = _closure([0], "2026-11-01", "2026-11-05", "2026-11-06", "23:00", "06:00")
+    assert closure_active(night, ts("2026-11-05 19:00"))     # 00:00 Almaty on the 6th, window from the 5th
+    assert closure_active(night, ts("2026-11-07 00:30"))     # 05:30 Almaty on the 7th, window from the 6th
+    assert not closure_active(night, ts("2026-11-07 02:00")) # 07:00 Almaty
+    assert not closure_active(night, ts("2026-11-04 17:00")) # 22:00 Almaty on the 4th: before the dates
+    day = _closure([0], "2026-11-01", "2026-11-05")
+    assert closure_active(day, ts("2026-11-05 18:00")) and not closure_active(day, ts("2026-11-05 19:30"))
+
+    p = synthetic_panel(n_units=60, days=9)                 # slots from 2026-11-04 00:00 UTC
+    known = _closure([10, 11], "2026-11-05 00:00", "2026-11-06", "2026-11-06")       # posted before
+    late = _closure([30], "2026-11-06 06:00", "2026-11-06", "2026-11-06")           # posted after origin
+    pc = Panel(p.S, p.units, p.slots, p.weather, p.adj, [known, late])
+    t = 48 * 2 + 6                                          # origin 2026-11-06 03:00 UTC (08:00 Almaty)
+    X = build_rows(pc, 2, [t], with_target=False, hist=_slot_hist(p.S, p.slots))
+    assert set(X.loc[X["closed"] == 1, "unit"]) == {10, 11}  # unit 30's post is not known yet
+    assert X.loc[X["unit"] == 9, "nb_closed"].item() == 1 and X.loc[X["unit"] == 12, "nb_closed"].item() == 1
+    assert X.loc[X["unit"] == 30, "closed"].item() == 0
+    X2 = build_rows(pc, 2, [t + 8], with_target=False, hist=_slot_hist(p.S, p.slots))  # 07:00 UTC: known
+    assert X2.loc[X2["unit"] == 30, "closed"].item() == 1
+    plain = build_rows(p, 2, [t], with_target=False, hist=_slot_hist(p.S, p.slots))
+    pd.testing.assert_frame_equal(plain[FEATURES], X[FEATURES])   # other features unchanged
+    assert (plain[CLOSURE_FEATURES] == 0).all().all()               # no closures -> zeros
+    assert closures_in(pc, range(48 * 9)) == 2 and closures_in(p, range(48 * 9)) == 0
+    print("ok: closure features — causal (post time), day / overnight windows, neighbours")
+
+
+def test_closure_gate():
+    """Closure features join the model only with enough closures in the train period."""
+    import json
+    from features_v2 import CLOSURE_FEATURES
+    p = synthetic_panel(n_units=200, days=6, seed=4)
+    few = [_closure([i], "2026-11-01", "2026-11-05") for i in range(2)]
+    many = [_closure([i, i + 1], "2026-11-01", f"2026-11-0{5 + i % 3}") for i in range(0, 60, 6)]
+    for cl, used in ((few, False), (many, True)):
+        with tempfile.TemporaryDirectory() as d:
+            rep = run(Panel(p.S, p.units, p.slots, p.weather, p.adj, cl), [1], out=Path(d))
+            meta = json.load(open(Path(d) / "meta.json"))
+        assert rep["closure_features"]["used"] is used
+        assert all(f in meta["features"] for f in CLOSURE_FEATURES) is used
+    print("ok: closure features used only with >= 5 closures in the train period")
+
+
 def test_training_residual_vs_absolute():
     """--compare trains the other setups on the same rows; meta.json records target/objective."""
     import json
@@ -170,6 +275,18 @@ def test_sticky_city():
     h1 = rep["horizons"]["1"]["regression"]
     old, nv = h1["variants"]["absolute/reg:squarederror"], h1["naive_now"]
     assert old["mae"] > nv["mae"] and old["r2"] > nv["r2"], "sticky city should reproduce the server problem"
+    for h, r in rep["horizons"].items():
+        j = r["jam_lift"]
+        assert j is not None and "plain" in j["test"] and "naive_now" in j["test"]
+        if j["serve"]:
+            pl, li = j["test"]["plain"], j["test"]["lifted"]
+            assert li["red_f1"] >= pl["red_f1"] + 0.02 and li["mae"] <= pl["mae"] * 1.02
+            assert li["same_color"] >= pl["same_color"] - 0.01
+        print(f"   sticky h={h}: jam lift {j['threshold']}->{j['level']} serve={j['serve']} | colour "
+              f"{j['test']['plain']['same_color']} -> {j['test'].get('lifted', j['test']['plain'])['same_color']}"
+              f" | red F1 {j['test']['plain']['red_f1']} -> {j['test'].get('lifted', j['test']['plain'])['red_f1']}"
+              f" | red forecast {j['test']['plain']['red_forecast']} -> "
+              f"{j['test'].get('lifted', j['test']['plain'])['red_forecast']} (observed {j['test']['plain']['red_observed']})")
     print("ok: sticky city — previous setup loses to naive on MAE (as on the server), new one wins")
 
 
@@ -180,6 +297,9 @@ if __name__ == "__main__" and "--db" not in __import__("sys").argv:
     test_training()
     test_residual_score()
     test_training_residual_vs_absolute()
+    test_jam_lift_serving()
+    test_closure_features()
+    test_closure_gate()
     test_sticky_city()
 
 
