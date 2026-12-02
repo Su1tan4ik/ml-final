@@ -78,6 +78,10 @@ ssh $SRV 'cat ~/almaty-traffic/models_v2/serving.json'
 
 ## Откат
 
+Последний бэкап (2026-12-02 07:19 UTC, перед перекрытиями и «поднятием» пробок) — `~/backup-before-closures-lift-2026-12-02-0719.tgz`;
+предыдущий (перед этой веткой) — `~/backup-before-residual-2026-12-01-1948.tgz`. Команда ниже берёт **самый свежий** `backup-before-residual-*`;
+чтобы откатить только последнее изменение, замените шаблон на `~/backup-before-closures-lift-*.tgz`.
+
 ```bash
 ssh $SRV 'cd ~/almaty-traffic && B=$(ls -t ~/backup-before-residual-*.tgz | head -1) && echo "restore $B" && docker compose --profile server stop collector && tar xzf "$B"; rmdir models_v2/.train.lock 2>/dev/null; docker compose --profile server up -d --build'
 ```

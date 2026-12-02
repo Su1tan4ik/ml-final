@@ -29,8 +29,19 @@ segment × direction units). MAE in congestion points (scale 1.5 = free … 9.5 
 | 1 h | **0.276** | 0.355 | 0.358 | 0.356 |
 | 2 h | **0.284** | 0.367 | 0.399 | 0.356 |
 
-Jam classifier (score ≥ 5.5), F1: 0.53 / 0.50 / 0.48 against 0.46 / 0.40 / 0.31 for the naive
+Jam classifier (score ≥ 5.5), F1: 0.55 / 0.52 / 0.50 against 0.46 / 0.40 / 0.31 for the naive
 forecast. The model beats the naive forecast by 15% / 23% / 29% and the previous version by ~22%.
+
+**Red (jam) segments on the map.** A median model is cautious with rare, sharp jams. It drew red
+on only 0.4–0.5% of segments, against 1.4% in reality. Where the jam classifier is confident, the
+map score is now lifted to red (`jam_lift`). Its threshold is chosen on validation and it is
+switched on only if the test confirms it.
+
+| Horizon | Red F1 without lift → with lift | Naive "as now" | MAE cost |
+|---|---|---|---|
+| 30 min | 0.33 → **0.40** | 0.37 | +0.6% |
+| 1 h | 0.31 → **0.42** | 0.33 | +1.0% |
+| 2 h | 0.28 → **0.41** | 0.26 | +1.3% |
 
 **Live check of what the map showed.** We compare stored forecasts with what Yandex later showed,
 city-wide. Morning rush, 08:00–10:00 Almaty, MAE of the forecast made 30 min / 1 h / 2 h ahead:
@@ -190,9 +201,9 @@ train.py, app.py, scraper/   V1 (archived; git tag v1-tiles-z15)
 - **Closures.** Closures are parsed with rules. Many get low confidence and are only shown, not
   used for routing, until a person confirms them.
 - **Weather.** Weather history starts on 2026-12-02, so the weather effect cannot be estimated yet.
-- **Sharp jams.** The median-based regressor is cautious with rare, sharp jams: red segments are
-  under-represented in the short-term forecast. The jam classifier output (`p_congested`) is stored
-  alongside.
+- **Sharp jams.** Jams are still slightly under-represented: about 1.0–1.4% red against 1.4% in
+  reality. The lift is kept deliberately conservative, so that a busier day does not turn the map
+  red by mistake.
 
 ## V1 (archived)
 
