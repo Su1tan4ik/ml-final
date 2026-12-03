@@ -394,6 +394,11 @@ def test_long_correction_applies_48h():
     P = fit_profile(p.S, p.slots, asof=p.slots[-1])
     F = predict_hours(P, start, 72)
     G = long_ml.apply_correction(Plus(), p.S, p.slots, p.units["highway"].values.astype(int), start, P, F)
+    # the nightly run passes times from the DB (datetime.timezone.utc, not pandas' UTC): must not fail
+    from datetime import timezone as _tz
+    model, rep = long_ml.fit_correction(p.S, p.slots, p.units["highway"].values.astype(int),
+                                        start.to_pydatetime().replace(tzinfo=_tz.utc))
+    assert "serve" in rep
     h = long_ml.CORRECT_HOURS
     np.testing.assert_allclose(G[:, :h], np.clip(F[:, :h] + 0.5, 1.5, 9.5), rtol=1e-6)
     np.testing.assert_array_equal(G[:, h:], F[:, h:])

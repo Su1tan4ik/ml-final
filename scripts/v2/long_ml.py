@@ -85,6 +85,7 @@ def fit_correction(S, slots, highway, now):
     """Nightly: train the correction on past forecast days (sample units), check it on the last two
     forecast days (lead <= CORRECT_HOURS) against the profile; refit on everything if it wins.
     Returns (model or None, report)."""
+    now = pd.Timestamp(now).tz_convert("UTC")              # DB datetimes carry datetime.timezone.utc
     H, hours = hourly_actual(S, slots)
     first = (slots[0] + pd.Timedelta(hours=ALMATY_UTC_OFFSET)).normalize()
     last = (now + pd.Timedelta(hours=ALMATY_UTC_OFFSET)).normalize()
@@ -122,6 +123,7 @@ def fit_correction(S, slots, highway, now):
 def apply_correction(model, S, slots, highway, asof, P, F):
     """Corrected copy of the hourly profile forecast F [units, hours] (hours from asof.ceil('h')):
     the first CORRECT_HOURS hours get profile + model change."""
+    asof = pd.Timestamp(asof).tz_convert("UTC")
     H, hours = hourly_actual(S, slots)
     rows = rows_for_origin(S, slots, H, hours, asof, highway, P=P, n_hours=CORRECT_HOURS, with_target=False)
     out = F.copy()
