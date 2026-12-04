@@ -133,6 +133,10 @@ will probably stay worse tomorrow.
 | 1 day | 0.213 | **0.190** (−10.5%) | 0.251 |
 | 2 days | 0.223 | **0.208** (−6.5%) | 0.256 |
 
+The first live nightly check (04.12, the last two forecast days, 0.46 M unit-hours) is more modest:
+MAE 0.240 → **0.230 (−4.4%)**, above the 2% bar, so the correction is on
+(`models_v2/long_ml_report.json`).
+
 ### 7. 90% prediction intervals
 
 The forecast comes with an interval: "with 90% probability between 4.1 and 6.8".
