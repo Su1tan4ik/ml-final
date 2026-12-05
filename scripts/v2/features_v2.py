@@ -51,6 +51,8 @@ FEATURES = [
     "highway", "dir", "oneway", "lanes", "length_m", "lat", "lon",
     # weather at origin
     "temp_c", "precip_1h",
+    # snow (Open-Meteo snowfall, cm): in the last hour / 6 h (roads stay slippery after it stops) / 24 h
+    "snow_1h", "snow_6h", "snow_24h",
 ]
 # Road closures from the city's Telegram channel (closures.py): the unit's own edge is closed at
 # the TARGET time / how many neighbouring units are. Only closures whose post was published by the
@@ -183,8 +185,10 @@ def load_matrix(conn, start: datetime, end: datetime, min_ok_share: float | None
     units["lanes"] = units["lanes"].astype(np.float32)
     units["highway"] = units["highway"].str.replace("_link", "").map(HIGHWAY_CODE).fillna(9).astype(np.int8)
 
-    weather = _sql("SELECT ts, temp_c, precip_1h FROM weather_obs WHERE ts BETWEEN %(a)s AND %(b)s",
-                          conn, params={"a": start, "b": end})
+    has_snow = conn.execute("SELECT count(*) FROM information_schema.columns WHERE table_name = 'weather_obs' "
+                            "AND column_name = 'snow_1h'").fetchone()[0] > 0      # migrate_006
+    weather = _sql("SELECT ts, temp_c, precip_1h" + (", snow_1h" if has_snow else "")
+                   + " FROM weather_obs WHERE ts BETWEEN %(a)s AND %(b)s", conn, params={"a": start, "b": end})
     w = weather_frame(slots, weather)
 
     return Panel(S, units, slots, w, _adjacency(units), load_closures(conn, units))
@@ -194,13 +198,19 @@ def weather_frame(slots: pd.DatetimeIndex, weather: pd.DataFrame) -> pd.DataFram
     """Weather per slot (row = slot position), gaps of up to 2 slots forward-filled. Values are cast
     to float32 first: pandas refuses to put float64 values like 9.32 into a float32 column
     (lossy setitem) — that broke live forecasting the moment weather started to arrive."""
-    w = pd.DataFrame(index=slots, columns=["temp_c", "precip_1h"], dtype=np.float32)
+    cols = ["temp_c", "precip_1h", "snow_1h"]
+    w = pd.DataFrame(index=slots, columns=cols, dtype=np.float32)
     if len(weather):
         ts = pd.to_datetime(weather["ts"], utc=True)
         ok = ts.isin(slots).values
-        w.loc[ts[ok], ["temp_c", "precip_1h"]] = (
-            weather.loc[ok, ["temp_c", "precip_1h"]].astype(np.float64).values.astype(np.float32))
-    return w.ffill(limit=2).reset_index(drop=True)
+        have = [c for c in cols if c in weather.columns]
+        w.loc[ts[ok], have] = weather.loc[ok, have].astype(np.float64).values.astype(np.float32)
+    w = w.ffill(limit=2).reset_index(drop=True)
+    # trailing snow sums up to and including each slot (hourly values sit in two half-hour slots: / 2)
+    s = w["snow_1h"]
+    w["snow_6h"] = (s.rolling(12, min_periods=6).sum() / 2).astype(np.float32)
+    w["snow_24h"] = (s.rolling(48, min_periods=24).sum() / 2).astype(np.float32)
+    return w
 
 
 def _directed(units: pd.DataFrame) -> tuple[sp.csr_matrix, sp.csr_matrix]:
@@ -461,6 +471,8 @@ def build_rows(p: Panel, h: int, t_idx, with_target: bool = True,
             "length_m": static["length_m"].values, "lat": static["lat"].values, "lon": static["lon"].values,
             "temp_c": p.weather["temp_c"].iloc[t] if t < len(p.weather) else np.nan,
             "precip_1h": p.weather["precip_1h"].iloc[t] if t < len(p.weather) else np.nan,
+            **{c: (p.weather[c].iloc[t] if c in p.weather and t < len(p.weather) else np.nan)
+               for c in ("snow_1h", "snow_6h", "snow_24h")},
             "closed": closed.astype(np.int8), "nb_closed": (p.adj @ closed).astype(np.float32),
         })
         f["unit"] = np.arange(n)

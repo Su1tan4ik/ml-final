@@ -65,6 +65,7 @@ CREATE TABLE weather_obs (
     humidity    real,
     wind_ms     real,
     precip_1h   real,
+    snow_1h     real,          -- cm of fresh snow in the hour (Open-Meteo), migrate_006
     visibility  real,
     description text
 );

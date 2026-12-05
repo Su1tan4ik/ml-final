@@ -511,7 +511,18 @@ def test_weather_frame():
     assert abs(w["temp_c"].iloc[5] - 9.32) < 1e-5 and np.isnan(w["temp_c"].iloc[6])   # ffill 2 slots
     assert abs(w["precip_1h"].iloc[3] - 0.25) < 1e-6
     assert weather_frame(slots, obs.iloc[:0])["temp_c"].isna().all()
-    print("ok: weather rows (float64 / Decimal) fit the float32 weather frame")
+    # snow: 2 cm per hour from 06:00 to 08:30 UTC (6 half-hour slots = 3 hours), then dry
+    sl = pd.date_range("2026-12-04 00:00", periods=48, freq="30min", tz="UTC")
+    sn = pd.DataFrame({"ts": sl, "temp_c": -5.0, "precip_1h": 0.0,
+                       "snow_1h": np.where((sl.hour >= 6) & (sl.hour < 9), 2.0, 0.0)})
+    ws = weather_frame(sl, sn)
+    i9 = list(sl).index(pd.Timestamp("2026-12-04 09:00", tz="UTC"))
+    assert abs(ws["snow_6h"].iloc[i9] - 6.0) < 1e-6         # 3 snowy hours x 2 cm inside the last 6 h
+    assert abs(ws["snow_6h"].iloc[i9 + 12] - 0.0) < 1e-6     # 6 h later: gone from the 6 h window
+    assert np.isnan(ws["snow_24h"].iloc[i9]) and abs(ws["snow_24h"].iloc[47] - 6.0) < 1e-6   # 24 h needs 12 h of data
+    i6 = list(sl).index(pd.Timestamp("2026-12-04 06:00", tz="UTC"))
+    assert ws["snow_6h"].iloc[i6 - 1] == 0.0 and abs(ws["snow_6h"].iloc[i6] - 1.0) < 1e-6   # trailing only
+    print("ok: weather rows (float64 / Decimal) fit the float32 weather frame; trailing snow sums")
 
 
 def test_training_residual_vs_absolute():

@@ -38,6 +38,8 @@ services:
       OWM_API_KEY: ${OWM_API_KEY:-}
       TG_BOT_TOKEN: ${TG_BOT_TOKEN:-}     # optional: Telegram alert when scraping fails (notify.py)
       TG_CHAT_ID: ${TG_CHAT_ID:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}   # optional: closures read by Claude (closures_llm.py)
+      MLFLOW_TRACKING_URI: http://mlflow:5000     # experiment log (train_v2.log_mlflow); missing server = skipped
     volumes: &appvol
       - ./data:/app/data
       - ./models_v2:/app/models_v2
@@ -55,6 +57,22 @@ services:
     environment: *appenv
     volumes: *appvol
     command: ["bash", "scrape_loop.sh"]
+
+  # experiment log: every nightly training -> params + metrics + report.json (UI: ssh -L 5001:localhost:5001)
+  mlflow:
+    profiles: ["server"]
+    build: { context: deploy, dockerfile: mlflow.Dockerfile }
+    image: almaty-traffic-mlflow
+    container_name: traffic_mlflow
+    restart: unless-stopped
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    command: ["mlflow", "server", "--host", "0.0.0.0", "--port", "5000",
+              "--backend-store-uri", "sqlite:////mlflow/mlflow.db",
+              "--artifacts-destination", "/mlflow/artifacts", "--serve-artifacts"]
+    volumes:
+      - ./data/v2/mlflow:/mlflow
+    ports:
+      - "127.0.0.1:${MLFLOW_PORT:-5001}:5000"
 
 volumes:
   pgdata:

@@ -88,7 +88,7 @@ REASON_GROUPS = {
     "neighbours": ["nb_mean", "nb_max", "nb_mean_lag_1"],
     "time": ["hour_sin", "hour_cos", "dow", "is_weekend", "minutes_ahead", "holiday", "school_break", "event"],
     "road": ["highway", "dir", "oneway", "lanes", "length_m", "lat", "lon"],
-    "weather": ["temp_c", "precip_1h"],
+    "weather": ["temp_c", "precip_1h", "snow_1h", "snow_6h", "snow_24h"],
     "closures": ["closed", "nb_closed"],
 }
 REASON_MAX_ROWS = 20_000

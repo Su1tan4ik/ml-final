@@ -79,6 +79,7 @@ def rows_for_origin(S, slots, H, hours, asof, highway, P=None, n_hours=LEAD_DAYS
 
 CORRECT_HOURS = 48       # validated so far for 1-2 days ahead only (backtest 2026-12-02); beyond: the profile
 MIN_GAIN = 0.02          # the nightly holdout must show >= 2% lower MAE than the profile to serve
+MAX_ROWS = 1_500_000     # nightly training sample (was 3 M: the gain is small, so the cost is halved)
 
 
 def fit_correction(S, slots, highway, now):
@@ -100,7 +101,7 @@ def fit_correction(S, slots, highway, now):
     test = df[(df["origin"] >= hold) & (df["lead_h"] <= CORRECT_HOURS)]
     if len(train) < 100_000 or len(test) < 10_000:
         return None, {"serve": False, "reason": f"too few rows (train {len(train)}, test {len(test)})"}
-    train = train.sample(n=min(len(train), 3_000_000), random_state=0).sort_values("origin")
+    train = train.sample(n=min(len(train), MAX_ROWS), random_state=0).sort_values("origin")
     cut = int(len(train) * 0.85)
     m = xgb.XGBRegressor(**PARAMS)
     m.fit(train.iloc[:cut][FEATS], train.iloc[:cut]["y"] - train.iloc[:cut]["profile"],
@@ -113,7 +114,8 @@ def fit_correction(S, slots, highway, now):
            "hours_corrected": CORRECT_HOURS, "serve": bool(mae_m <= mae_p * (1 - MIN_GAIN))}
     if not rep["serve"]:
         return None, rep
-    full = df[df["target"] < now].sample(n=min(len(df), 3_000_000), random_state=1)
+    full = df[df["target"] < now]
+    full = full.sample(n=min(len(full), MAX_ROWS), random_state=1)
     final = xgb.XGBRegressor(**{**{k: v for k, v in PARAMS.items() if k != "early_stopping_rounds"},
                                 "n_estimators": int(m.best_iteration) + 1})
     final.fit(full[FEATS], full["y"] - full["profile"], verbose=False)

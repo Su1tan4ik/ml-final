@@ -123,6 +123,46 @@ def main():
     run(panel, a.horizons, a.max_train_rows, OUT, target=a.target, objective=a.objective, compare=a.compare)
 
 
+def log_mlflow(report, report_path, feats, target, objective, max_train_rows):
+    """One MLflow run per training (params, per-horizon metrics, report.json). Tracking store:
+    MLFLOW_TRACKING_URI or file:data/v2/mlruns. Never fails the training."""
+    try:
+        import mlflow
+    except ImportError:
+        return
+    try:
+        mlflow.set_tracking_uri(os.getenv("MLFLOW_TRACKING_URI") or (ROOT / "data" / "v2" / "mlruns").as_uri())
+        mlflow.set_experiment("almaty-traffic-short-term")
+        with mlflow.start_run(run_name=report["trained_at"]):
+            d = report["data"]
+            mlflow.log_params({"target": target, "objective": objective, "features": len(feats),
+                               "n_estimators_cap": REG_PARAMS["n_estimators"], "max_depth": REG_PARAMS["max_depth"],
+                               "learning_rate": REG_PARAMS["learning_rate"], "max_train_rows": max_train_rows,
+                               "data_from": d["from"], "data_to": d["to"], "active_units": d["active_units"],
+                               "peak_hours": ",".join(map(str, report.get("peak_hours", []))),
+                               "closure_features": report["closure_features"]["used"]})
+            for h, r in report["horizons"].items():
+                g, c, j, iv = r["regression"], r.get("classification") or {}, r.get("jam_lift") or {}, r.get("interval") or {}
+                m = {"mae": g["xgboost"]["mae"], "mae_naive": g["naive_now"]["mae"], "r2": g["xgboost"]["r2"],
+                     "mae_profile": g["time_profile"]["mae"], "best_iteration": g["best_iteration"]}
+                if c:
+                    m.update(cls_f1=c["xgboost"]["f1"], cls_f1_naive=c["naive_now"]["f1"], cls_roc_auc=c["xgboost"].get("roc_auc"))
+                if j:
+                    m.update(map_jam_f1=j["test"]["final"]["jam_f1"], map_red_f1=j["test"]["final"]["red_f1"],
+                             map_mae=j["test"]["final"]["mae"])
+                if iv:
+                    m.update(interval_coverage=iv["test"]["all"]["coverage"], interval_width=iv["test"]["all"]["mean_width"])
+                    if iv["test"].get("jammed_now"):
+                        m["interval_coverage_jammed_now"] = iv["test"]["jammed_now"]["coverage"]
+                bc = r.get("bootstrap_95ci") or {}
+                if bc:
+                    m.update(gain_ci_low=bc["gain_vs_naive"][0], gain_ci_high=bc["gain_vs_naive"][1])
+                mlflow.log_metrics({f"h{h}_{k}": float(v) for k, v in m.items() if v is not None})
+            mlflow.log_artifact(str(report_path))
+    except Exception as e:  # noqa: BLE001
+        print(f"mlflow logging skipped: {type(e).__name__}: {e}")
+
+
 def publish(stage, out):
     """Move the freshly trained files from `stage` into `out` one by one with os.replace
     (atomic per file; meta.json last) and drop model files of horizons not trained this
@@ -520,6 +560,7 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
                "horizons": [int(h) for h in report["horizons"]]},
               open(out / "meta.json", "w"), indent=2)
     json.dump(report, open(out / "report.json", "w"), indent=2, ensure_ascii=False)
+    log_mlflow(report, out / "report.json", feats, target, objective, max_train_rows)
     publish(out, final)
     print(f"saved to {final} in {time.time() - t0:.0f}s")
     return report
