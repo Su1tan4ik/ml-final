@@ -12,6 +12,7 @@ Main entry points:
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta, timezone
 
@@ -312,13 +313,30 @@ def model_score(reg, df: pd.DataFrame, features: list[str], target: str) -> np.n
     return np.clip(target_base(df, target) + reg.predict(df[features]), FREE, 9.5)
 
 
-def interval_bounds(qmod, df: pd.DataFrame, features: list[str]) -> tuple[np.ndarray, np.ndarray]:
+def interval_group(df: pd.DataFrame, peak) -> np.ndarray:
+    """Calibration group of each row, known at forecast time: the naive level now (free / mid / jam)
+    x peak hour of the target (1 / 0). One conformal offset per group (Mondrian conformal) keeps
+    ~90% coverage for segments jammed now too, not just on average."""
+    base = naive_forecast(df)
+    level = np.where(base >= 5.5, "jam", np.where(base >= 2.5, "mid", "free"))
+    pk = np.broadcast_to(np.asarray(peak, dtype=bool), len(df)).astype(int).astype(str)
+    return np.char.add(np.char.add(level.astype(str), "|"), pk)
+
+
+def interval_bounds(qmod, df: pd.DataFrame, features: list[str], peak=None, target_ts=None) -> tuple[np.ndarray, np.ndarray]:
     """90% prediction interval of the score from the quantile model (xgb_q_h*.json): its 5% / 95%
-    quantiles of the change vs naive, widened by the conformal offset stored in the model file."""
+    quantiles of the change vs naive, widened by the conformal offset stored in the model file —
+    per calibration group when the file has them (peak: bool or array; or target_ts to derive it)."""
     b = qmod.get_booster()
     qhat = float(b.attr("conformal_qhat") or 0.0)
     base = naive_forecast(df).astype(np.float64)
     q = np.asarray(qmod.predict(df[features])).reshape(len(df), -1)
+    groups = json.loads(b.attr("conformal_qhat_groups")) if b.attr("conformal_qhat_groups") else None
+    if groups:
+        if peak is None:
+            ph = json.loads(b.attr("conformal_peak_hours") or "[]")
+            peak = target_ts is not None and lift_group(target_ts, ph) == "peak"
+        qhat = pd.Series(interval_group(df, peak)).map(groups).fillna(qhat).values.astype(np.float64)
     lo, hi = base + q[:, 0] - qhat, base + q[:, -1] + qhat
     return np.clip(np.minimum(lo, hi), FREE, 9.5), np.clip(np.maximum(lo, hi), FREE, 9.5)
 
@@ -337,6 +355,19 @@ def lift_group(target_ts, peak_hours) -> str:
     """'peak' for a weekday target time (Almaty) whose hour is one of peak_hours, else 'offpeak'."""
     loc = pd.Timestamp(target_ts).tz_convert("UTC") + pd.Timedelta(hours=ALMATY_UTC_OFFSET)
     return "peak" if loc.day_of_week < 5 and loc.hour in set(peak_hours) else "offpeak"
+
+
+def orange_lift(score: np.ndarray, p_congested: np.ndarray, threshold: float) -> np.ndarray:
+    """Where the jam classifier says "jam" (p >= its F1-tuned threshold) show at least orange (5.5):
+    the median regressor alone drew 2.3x fewer jams than there were (live check 03-05.12)."""
+    return np.where(p_congested >= threshold, np.maximum(score, 5.5), score)
+
+
+def keep_red(score: np.ndarray, p_congested: np.ndarray, cur: np.ndarray, p_min: float) -> np.ndarray:
+    """A segment red now stays red when the classifier is at least p_min sure of a jam."""
+    with np.errstate(invalid="ignore"):
+        m = (np.nan_to_num(cur) >= 6.5) & (p_congested >= p_min)
+    return np.where(m, np.maximum(score, 6.5), score)
 
 
 def jam_lift(score: np.ndarray, p_congested: np.ndarray, threshold: float, level: float) -> np.ndarray:

@@ -405,6 +405,37 @@ def test_long_correction_applies_48h():
     print(f"ok: 1-2 day correction touches only the first {h} hours of the 3-week forecast")
 
 
+def test_orange_keep_red_and_groups():
+    """Map steps on top of the regressor + Mondrian (per-group) conformal intervals."""
+    import json
+    from features_v2 import interval_bounds, interval_group, keep_red, orange_lift
+    from predict_v2 import serve_scores
+    score, p = np.array([3.0, 3.0, 7.0, 4.0]), np.array([0.4, 0.2, 0.9, 0.6])
+    np.testing.assert_allclose(orange_lift(score, p, 0.3), [5.5, 3.0, 7.0, 5.5])
+    cur = np.array([7.0, 7.0, np.nan, 6.0])
+    np.testing.assert_allclose(keep_red(score, p, cur, 0.3), [6.5, 3.0, 7.0, 4.0])   # red now and p >= 0.3
+    X = pd.DataFrame({"cur": [7.0, 2.0, 3.0], "slot_hist_mean": [7.0, 2.0, 3.0]})
+    jl = {"jam_lift": json.dumps({"peak_hours": [], "peak": None, "offpeak": None,
+                                  "orange_threshold": 0.3, "keep_red_p": 0.5})}
+    s, _, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, _FakeReg(-2.0, {"target": TARGET_RESIDUAL}),
+                              _FakeCls([0.6, 0.35, 0.1], jl), target_ts=pd.Timestamp("2026-12-02 03:00", tz="UTC"))
+    np.testing.assert_allclose(s, [6.5, 5.5, FREE])        # kept red / lifted to orange / plain
+    assert info["orange_lift"] == 0.3 and info["keep_red"] == 0.5
+    g = interval_group(X, np.array([True, False, False]))
+    assert list(g) == ["jam|1", "free|0", "mid|0"]
+
+    class _Q(_FakeReg):
+        def predict(self, X):
+            return np.column_stack([np.zeros(len(X)), np.zeros(len(X))])
+    q = _Q(0, {"conformal_qhat": "0.1", "conformal_qhat_groups": json.dumps({"jam|1": 2.0}),
+               "conformal_peak_hours": "[8]"})
+    lo, hi = interval_bounds(q, X, ["cur"], peak=np.array([True, False, False]))
+    np.testing.assert_allclose(hi - lo, [4.0, 0.2, 0.2])    # the jammed-at-peak group gets its own offset
+    lo2, hi2 = interval_bounds(q, X, ["cur"], target_ts=pd.Timestamp("2026-12-02 03:00", tz="UTC"))  # 08:00 Wed
+    np.testing.assert_allclose(hi2 - lo2, [4.0, 0.2, 0.2])
+    print("ok: orange lift / keep red in serving; per-group conformal offsets (from peak or target time)")
+
+
 def test_weather_frame():
     """Real weather rows (float64 / Decimal from the DB) must fit the float32 frame."""
     from decimal import Decimal
@@ -486,6 +517,7 @@ if __name__ == "__main__" and "--db" not in __import__("sys").argv:
     test_red_share()
     test_closures_llm_mapping()
     test_long_correction_applies_48h()
+    test_orange_keep_red_and_groups()
     test_directed_neighbours()
     test_closure_features()
     test_closure_gate()

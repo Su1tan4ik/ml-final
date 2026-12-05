@@ -27,7 +27,7 @@ import xgboost as xgb
 from common import ROOT
 from db import connect
 from features_v2 import (FREE, SLOT_HIST_DAYS, TARGET_ABSOLUTE, _slot_hist, build_rows, extend, interval_bounds,
-                         jam_lift, lift_group,
+                         jam_lift, keep_red, lift_group, orange_lift,
                          load_matrix, model_score, naive_forecast)
 
 MODELS = ROOT / "models_v2"
@@ -61,7 +61,7 @@ def serve_scores(X, features, meta_target, cong, reg=None, cls=None, target_ts=N
     if cls is not None:
         p_cong = cls.predict_proba(X[features])[:, 1]
         info["p_congested"] = "xgboost"
-        b, params, group = cls.get_booster(), None, "all"
+        b, params, group, jl = cls.get_booster(), None, "all", {}
         if b.attr("jam_lift"):
             jl = json.loads(b.attr("jam_lift"))
             group = lift_group(target_ts, jl.get("peak_hours", [])) if target_ts is not None else "offpeak"
@@ -71,6 +71,12 @@ def serve_scores(X, features, meta_target, cong, reg=None, cls=None, target_ts=N
         if reg is not None and params:           # lift was tuned on the model score, not on naive
             score = jam_lift(score, p_cong, params["threshold"], params["level"])
             info["jam_lift"] = {**params, "group": group}
+        if reg is not None and jl.get("orange_threshold") is not None:   # classifier "jam" -> at least orange
+            score = orange_lift(score, p_cong, float(jl["orange_threshold"]))
+            info["orange_lift"] = float(jl["orange_threshold"])
+        if reg is not None and jl.get("keep_red_p") is not None:         # red now + classifier sure -> stays red
+            score = keep_red(score, p_cong, X["cur"].values, float(jl["keep_red_p"]))
+            info["keep_red"] = float(jl["keep_red_p"])
     else:                                        # 0/1: congested by the served score
         p_cong = (score >= cong).astype(float)
     return score, p_cong, info
@@ -121,7 +127,7 @@ def main():
         if (MODELS / f"xgb_q_h{h}.json").exists():      # 90% interval (train_v2.fit_interval)
             qm = xgb.XGBRegressor()
             qm.load_model(MODELS / f"xgb_q_h{h}.json")
-            lo, hi_b = interval_bounds(qm, X, meta["features"])
+            lo, hi_b = interval_bounds(qm, X, meta["features"], target_ts=hi + timedelta(minutes=30 * h))
             lo, hi_b = np.minimum(lo, score), np.maximum(hi_b, score)   # the served (maybe lifted) score is inside
             served[str(h)]["interval"] = "90%"
         u = panel.units.iloc[X["unit"].values]
