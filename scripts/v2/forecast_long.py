@@ -26,7 +26,8 @@ import pandas as pd
 from common import ROOT
 from db import connect
 from features_v2 import ALMATY_UTC_OFFSET, GOOD_SLOT_SHARE, good_slots_sql, load_matrix
-from long_profile import RED_SHARE_THRESHOLD, fit_profile, fit_red_share, hourly_actual, predict_hours, red_lift
+from long_profile import (JAM, JAM_SHARE_THRESHOLD, RED_SHARE_THRESHOLD, fit_profile, fit_red_share, fit_share,
+                          hourly_actual, predict_hours, red_lift)
 
 HISTORY_DAYS = 56
 HOURS = 21 * 24
@@ -35,7 +36,8 @@ EVAL_SAMPLE = 10                # evaluate units with edge_id % EVAL_SAMPLE = 0
 EVAL_MAX_DAYS = 30              # look back this many target days for missing evaluations
 CONGESTED = 5.5
 METHOD = ("profile v2: recency-weighted weekday x half-hour, shrinkage, KZ holidays = Sunday; "
-          f"red where red on >= {RED_SHARE_THRESHOLD:.0%} of similar days")
+          f"red where red on >= {RED_SHARE_THRESHOLD:.0%} of similar days, "
+          f"at least orange where jammed on >= {JAM_SHARE_THRESHOLD:.0%}")
 ALMATY = timezone(timedelta(hours=ALMATY_UTC_OFFSET))
 
 
@@ -81,11 +83,13 @@ def make_forecast(conn, made_on: date, dry: bool = False, asof: datetime | None 
     p = load_matrix(conn, hi - timedelta(days=HISTORY_DAYS), hi, min_ok_share=GOOD_SLOT_SHARE)
     P = fit_profile(p.S, p.slots, asof=pd.Timestamp(hi))
     R = fit_red_share(p.S, p.slots, asof=pd.Timestamp(hi))
+    Jm = fit_share(p.S, p.slots, JAM, asof=pd.Timestamp(hi))
     start = (pd.Timestamp(hi) + pd.Timedelta(minutes=30)).ceil("h")
     F = predict_hours(P, start, HOURS)
     if asof is None:                         # live daily run: ML correction of the next 48 h (long_ml.py)
         F = _ml_correction(p, P, F, start)
-    F = red_lift(F, predict_hours(R, start, HOURS))
+    F = red_lift(F, predict_hours(R, start, HOURS), RED_SHARE_THRESHOLD,
+                 predict_hours(Jm, start, HOURS), JAM_SHARE_THRESHOLD)
     arr = np.round(F * 100).astype(np.int16)
     info = {"made_on": made_on, "made_at": hi, "start_ts": start.to_pydatetime(), "hours": HOURS,
             "units": int(len(p.units)), "history_from": p.slots[0].to_pydatetime(),

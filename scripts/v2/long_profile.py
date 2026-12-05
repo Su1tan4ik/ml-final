@@ -101,7 +101,8 @@ def fit_red_share(S: np.ndarray, slots: pd.DatetimeIndex, asof: pd.Timestamp | N
 
 
 JAM = 5.5
-JAM_SHARE_THRESHOLD = None   # set from long_red_backtest.py (jam = score >= 5.5); None = not used
+JAM_SHARE_THRESHOLD = 0.4    # backtest 2026-12-05 (jam = score >= 5.5, red fixed at 0.5): jams forecast
+                             # 0.74% -> 1.40% (reality 1.37%), jam F1 0.43 -> 0.50 (peaks 0.48 -> 0.56), MAE +0.7%
 RED_SHARE_THRESHOLD = 0.5   # backtest 2026-12-02 (8 forecast days, 7 M unit-hours): weekday peaks red
                             # 0.58% -> 1.37% (reality 1.30%), red F1 0.37 -> 0.45, MAE +0.6%
 
