@@ -270,6 +270,11 @@ def main():
             make_forecast(conn, today, dry=a.dry_run)
         if not a.dry_run:
             evaluate(conn, today)
+            try:                                  # daily live quality of the short-term forecast + alert
+                import monitoring
+                monitoring.run(conn, today)
+            except Exception as e:  # noqa: BLE001 — monitoring must not break the forecast run
+                print(f"live quality failed: {type(e).__name__}: {e}")
 
 
 if __name__ == "__main__":

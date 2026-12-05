@@ -29,15 +29,7 @@ HALF_LIFE_DAYS = 14.0
 K_SHRINK = 1.0          # prior strength, in "observations"
 SUNDAY = 6
 
-# Fixed-date public holidays of Kazakhstan (day off). Kurban ait (lunar calendar) and
-# government-moved working days change every year: add them to EXTRA_HOLIDAYS.
-FIXED_HOLIDAYS = {(1, 1), (1, 2), (1, 7), (3, 8), (3, 21), (3, 22), (3, 23), (5, 1), (5, 7),
-                  (5, 9), (7, 6), (8, 30), (10, 25), (12, 16)}
-EXTRA_HOLIDAYS: set[date] = set()
-
-
-def is_holiday(d: date) -> bool:
-    return (d.month, d.day) in FIXED_HOLIDAYS or d in EXTRA_HOLIDAYS
+from calendar_kz import is_holiday  # noqa: E402 — public holidays + data/v2/calendar.csv
 
 
 def day_type(local_days: pd.DatetimeIndex) -> np.ndarray:

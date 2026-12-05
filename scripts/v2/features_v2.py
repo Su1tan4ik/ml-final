@@ -20,6 +20,8 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
+from calendar_kz import flags as cal_flags
+
 SLOT = timedelta(minutes=30)
 PER_DAY = 48
 SLOT_HIST_DAYS = 7  # window of slot_hist_mean; must fit in predict_v2.HISTORY_DAYS
@@ -43,6 +45,8 @@ FEATURES = [
     #  _directed / _hop2 stay for the graph neural network experiment, gnn_v2.py)
     # calendar of the target slot (Almaty local time)
     "hour_sin", "hour_cos", "dow", "is_weekend", "minutes_ahead",
+    # calendar of the target day (calendar_kz: public holidays + data/v2/calendar.csv)
+    "holiday", "school_break", "event",
     # static road attributes
     "highway", "dir", "oneway", "lanes", "length_m", "lat", "lon",
     # weather at origin
@@ -450,6 +454,7 @@ def build_rows(p: Panel, h: int, t_idx, with_target: bool = True,
             "hour_sin": np.float32(np.sin(2 * np.pi * hour / 24)),
             "hour_cos": np.float32(np.cos(2 * np.pi * hour / 24)),
             "dow": np.int8(local.dayofweek), "is_weekend": np.int8(local.dayofweek >= 5),
+            **dict(zip(("holiday", "school_break", "event"), map(np.int8, cal_flags(local.date())))),
             "minutes_ahead": np.int16(30 * h),
             "highway": static["highway"].values, "dir": static["dir"].values.astype(np.int8),
             "oneway": static["oneway"].values.astype(np.int8), "lanes": static["lanes"].values,

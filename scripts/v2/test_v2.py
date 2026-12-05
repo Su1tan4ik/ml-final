@@ -436,6 +436,68 @@ def test_orange_keep_red_and_groups():
     print("ok: orange lift / keep red in serving; per-group conformal offsets (from peak or target time)")
 
 
+def test_bootstrap_ci():
+    """Block bootstrap over forecast moments: a clearly better model gets a CI above zero."""
+    from train_v2 import bootstrap_ci
+    rng = np.random.default_rng(0)
+    t = np.repeat(np.arange(200), 50)
+    y = rng.uniform(1.5, 9.5, len(t))
+    naive = y + rng.normal(0, 1.0, len(t))
+    pred = y + rng.normal(0, 0.7, len(t))
+    ci = bootstrap_ci(t, y, pred, naive, pred, b=300)
+    assert ci["blocks"] == 200 and ci["gain_vs_naive"][0] > 0.2 and ci["p_no_gain"] == 0.0
+    assert ci["mae_model"][0] < ci["mae_model"][1] < ci["mae_naive"][0]
+    same = bootstrap_ci(t, y, naive, naive, naive, b=300)
+    assert same["gain_vs_naive"][0] <= 0 <= same["gain_vs_naive"][1]
+    print(f"ok: block bootstrap — gain CI {ci['gain_vs_naive']}, identical models straddle 0")
+
+
+def test_reasons():
+    """Why-this-forecast: TreeSHAP groups for notable forecasts of a real (small) trained model."""
+    import json
+    import xgboost as xgb
+    from predict_v2 import REASON_GROUPS, reasons
+    p = synthetic_panel(n_units=300, days=10)
+    with tempfile.TemporaryDirectory() as d:
+        run(p, [1], out=Path(d))
+        reg = xgb.XGBRegressor()
+        reg.load_model(Path(d) / "xgb_reg_h1.json")
+        feats = json.load(open(Path(d) / "meta.json"))["features"]
+    X = build_rows(p, 1, [48 * 9 + 6], with_target=False, hist=_slot_hist(p.S, p.slots))   # a morning rush origin
+    score = model_score(reg, X, feats, TARGET_RESIDUAL)
+    score[:3] = 9.0                                        # pretend the map lifted three segments
+    pos, txt = reasons(reg, X, feats, TARGET_RESIDUAL, score, X["cur"].values)
+    assert len(pos) == len(txt) > 0 and set(pos[:0]) <= set(range(len(X)))
+    keys = set(REASON_GROUPS) | {"lift"}
+    for t in txt:
+        for part in t.split("|"):
+            k, _, v = part.partition(":")
+            assert k in keys and (k == "lift" or abs(float(v)) >= 0.05), t
+    assert any("lift:" in t for t in txt)
+    print(f"ok: reasons for {len(pos)} notable forecasts, e.g. {txt[0]!r}")
+
+
+def test_calendar():
+    """Public holidays built in; school holidays / events / moved days off from the CSV."""
+    from datetime import date
+    import calendar_kz as cal
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / "calendar.csv"
+        f.write_text("# comment\ndate_from,date_to,kind,name\n2026-12-29,2027-01-02,school_break,winter\n"
+                     "2026-12-20,2026-12-20,event,match\n2027-01-03,,holiday,moved day off\n", encoding="utf-8")
+        old, cal.CALENDAR_CSV = cal.CALENDAR_CSV, f
+        try:
+            assert cal.flags(date(2026, 12, 16)) == (1, 0, 0)      # Independence Day, built in
+            assert cal.flags(date(2026, 12, 30)) == (0, 1, 0)
+            assert cal.flags(date(2027, 1, 1)) == (1, 1, 0)        # New Year inside the school break
+            assert cal.flags(date(2026, 12, 20)) == (0, 0, 1)
+            assert cal.flags(date(2027, 1, 3)) == (1, 0, 0)        # date_to empty = one day
+            assert cal.flags(date(2026, 12, 21)) == (0, 0, 0)
+        finally:
+            cal.CALENDAR_CSV = old
+    print("ok: calendar — fixed holidays + school breaks / events / moved days off from the CSV")
+
+
 def test_weather_frame():
     """Real weather rows (float64 / Decimal from the DB) must fit the float32 frame."""
     from decimal import Decimal
@@ -518,6 +580,9 @@ if __name__ == "__main__" and "--db" not in __import__("sys").argv:
     test_closures_llm_mapping()
     test_long_correction_applies_48h()
     test_orange_keep_red_and_groups()
+    test_bootstrap_ci()
+    test_reasons()
+    test_calendar()
     test_directed_neighbours()
     test_closure_features()
     test_closure_gate()

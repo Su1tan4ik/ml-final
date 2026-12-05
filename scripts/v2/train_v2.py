@@ -151,6 +151,31 @@ def map_metrics(y, score):
 
 
 KEEP_RED_P = [0.6, 0.5, 0.4, 0.3, 0.2, 0.0]
+BOOTSTRAP_B = 1000
+
+
+def bootstrap_ci(t, y, pred, naive, served, b=BOOTSTRAP_B, seed=0):
+    """95% intervals by a block bootstrap over forecast moments (all segments of one snapshot move
+    together, so rows are not independent): MAE of the model and of naive, the relative gain, and
+    jam F1 of what the map shows vs naive. p = share of resamples where the model does not win."""
+    df = pd.DataFrame({"t": t, "em": np.abs(pred - y), "en": np.abs(naive - y),
+                       "tp": (served >= CONGESTED) & (y >= CONGESTED), "fp": (served >= CONGESTED) & (y < CONGESTED),
+                       "fn": (served < CONGESTED) & (y >= CONGESTED),
+                       "ntp": (naive >= CONGESTED) & (y >= CONGESTED), "nfp": (naive >= CONGESTED) & (y < CONGESTED),
+                       "nfn": (naive < CONGESTED) & (y >= CONGESTED)})
+    g = df.groupby("t").agg(n=("em", "size"), em=("em", "sum"), en=("en", "sum"), tp=("tp", "sum"), fp=("fp", "sum"),
+                            fn=("fn", "sum"), ntp=("ntp", "sum"), nfp=("nfp", "sum"), nfn=("nfn", "sum")).to_numpy(float)
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(g), size=(b, len(g)))
+    tot = g[idx].sum(1)                                   # [b, columns]
+    n, em, en, tp, fp, fn, ntp, nfp, nfn = tot.T
+    mae_m, mae_n = em / n, en / n
+    gain = 1 - mae_m / mae_n
+    f1m, f1n = 2 * tp / (2 * tp + fp + fn), 2 * ntp / (2 * ntp + nfp + nfn)
+    ci = lambda x: [round(float(np.percentile(x, 2.5)), 4), round(float(np.percentile(x, 97.5)), 4)]
+    return {"resamples": b, "blocks": int(len(g)), "mae_model": ci(mae_m), "mae_naive": ci(mae_n),
+            "gain_vs_naive": ci(gain), "p_no_gain": round(float(np.mean(gain <= 0)), 4),
+            "jam_f1_map": ci(f1m), "jam_f1_naive": ci(f1n), "p_jam_f1_no_gain": round(float(np.mean(f1m <= f1n)), 4)}
 
 
 def choose_keep_red(y_val, score_val, p_val, cur_val, plain_val):
@@ -382,6 +407,7 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
                     variants[f"{tg}/{ob}"] = reg_metrics(y, model_score(alt, test, feats, tg))
             res_h["regression"]["variants"] = variants
 
+        served_test = pred                        # what the map shows (the chain below may replace it)
         if ycls_fit.sum() >= 20 and ycls_val.sum() >= 5:
             cls = xgb.XGBClassifier(**CLS_PARAMS)
             cls.fit(fit[feats], ycls_fit, eval_set=[(val[feats], ycls_val)], verbose=False)
@@ -433,6 +459,7 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
             keep_ok = (kp is not None and kr["red_f1"] >= orange["red_f1"] + LIFT_MIN_RED_F1_GAIN
                        and kr["mae"] < naive_mae and kr["mae"] <= plain["mae"] * (1 + LIFT_MAX_MAE_LOSS + 0.01))
             served_m = kr if keep_ok else orange
+            served_test = keep_red(o_test, pt, test["cur"].values, kp) if keep_ok else o_test
             res_h["jam_lift"] = {"peak_hours": peak_hours, "groups": groups, "serve": bool(serve),
                                  "orange": {"threshold": thr, "serve": bool(orange_ok)},
                                  "keep_red": {"p": kp, "serve": bool(keep_ok)},
@@ -449,6 +476,8 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
         else:
             res_h["classification"] = None
             print(f"h={h}: too few congested examples for a classifier")
+
+        res_h["bootstrap_95ci"] = bootstrap_ci(test["t"].values, y, pred, naive, served_test)
 
         # 90% prediction interval (quantile model + conformal offset); served if test coverage is sane
         qm = fit_interval(fit, val, feats, pk_val, peak_hours)
@@ -477,6 +506,7 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
               + (f" | F1 {c['xgboost']['f1']} vs naive {c['naive_now']['f1']} (thr {c['threshold']})" if c else "")
               + ("".join(f" | {k}: MAE {v['mae']}" for k, v in r["variants"].items()) if compare else "")
               + _lift_note(res_h.get("jam_lift"))
+              + (lambda bc: f" | 95% CI gain vs naive {bc['gain_vs_naive']} (p={bc['p_no_gain']})")(res_h["bootstrap_95ci"])
               + (lambda iv: f" | 90% interval: coverage {iv['test']['all']['coverage']}, mean width "
                  f"{iv['test']['all']['mean_width']} (changed targets: {(iv['test']['changed_targets'] or {}).get('coverage')})"
                  f" serve={iv['serve']}")(res_h["interval"])

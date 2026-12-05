@@ -1,0 +1,4 @@
+# Copy to data/v2/calendar.csv (on the server: ~/almaty-traffic/data/v2/calendar.csv) and fill in.
+# kind: holiday (an extra / moved day off), school_break, event. Almaty dates, both ends included.
+# Fixed public holidays of Kazakhstan are built in (calendar_kz.FIXED_HOLIDAYS) - no need to list them.
+date_from,date_to,kind,name

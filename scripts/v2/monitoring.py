@@ -1,0 +1,139 @@
+"""
+Live quality, one row per finished day (Almaty) and horizon, from ALL stored short-term forecasts
+joined with what Yandex showed at their target time (the naive forecast = the snapshot at the moment
+the forecast was made):
+  * MAE of the served score and of the naive forecast
+  * jams (score >= 5.5): confusion counts for the served score, the classifier (p_congested >= its
+    threshold) and the naive forecast; red (>= 6.5) for the served score and naive
+  * 90% interval coverage, overall and for segments jammed at forecast time
+Stored in `live_quality`; /api/live_quality and the "Сверка" tab chart it. After the newest day a
+Telegram alert (notify.send, silent without TG_*) if the model lost to naive on MAE or the interval
+covered < 80%.
+
+    python monitoring.py                # missing days of the last 30
+    python monitoring.py --day 2026-12-04
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from datetime import date, datetime, timedelta, timezone
+
+from common import ROOT
+from db import connect
+from features_v2 import GOOD_SLOT_SHARE, good_slots_sql
+
+ALMATY = timezone(timedelta(hours=5))
+MAX_DAYS = 30
+ALERT_MIN_COVERAGE = 0.80
+
+DDL = """CREATE TABLE IF NOT EXISTS live_quality (
+    day date NOT NULL, h smallint NOT NULL, n integer NOT NULL,
+    mae real, mae_naive real,
+    jam_tp integer, jam_fp integer, jam_fn integer,
+    cls_tp integer, cls_fp integer, cls_fn integer,
+    naive_jam_tp integer, naive_jam_fp integer, naive_jam_fn integer,
+    red_tp integer, red_fp integer, red_fn integer,
+    naive_red_tp integer, naive_red_fp integer, naive_red_fn integer,
+    cov_n integer, cov_in integer, cov_jam_n integer, cov_jam_in integer,
+    computed_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (day, h))"""
+
+
+def thresholds() -> dict[int, float]:
+    """Classifier thresholds per horizon from the current models (0.5 when unknown)."""
+    try:
+        t = json.load(open(ROOT / "models_v2" / "meta.json")).get("thresholds", {})
+        return {int(h): float(v) for h, v in t.items()}
+    except (OSError, ValueError):
+        return {}
+
+
+def day_quality(conn, d: date) -> list[dict]:
+    a = datetime(d.year, d.month, d.day, tzinfo=ALMATY).astimezone(timezone.utc)
+    b = a + timedelta(days=1)
+    thr = thresholds()
+    has_iv = conn.execute("SELECT count(*) FROM information_schema.columns WHERE table_name = 'forecast' "
+                          "AND column_name = 'score_lo'").fetchone()[0] > 0
+    lo, hi = ("f.score_lo", "f.score_hi") if has_iv else ("NULL::real", "NULL::real")
+    values = ", ".join(f"({h}, {t})" for h, t in thr.items()) or "(0, 0.5)"
+    sql = f"""
+        WITH t AS (SELECT * FROM (VALUES {values}) v(h, thr)),
+        j AS (
+          SELECT (extract(epoch FROM f.target_ts - f.made_at) / 1800)::int AS h,
+                 f.score::float8 AS fc, coalesce(f.p_congested, (f.score >= 5.5)::int)::float8 AS p,
+                 {lo}::float8 AS lo, {hi}::float8 AS hi, o.score::float8 AS obs, n.score::float8 AS now
+          FROM forecast f
+          JOIN traffic_obs o ON o.ts = f.target_ts AND o.edge_id = f.edge_id AND o.dir = f.dir
+          JOIN traffic_obs n ON n.ts = f.made_at AND n.edge_id = f.edge_id AND n.dir = f.dir
+          WHERE f.target_ts >= %(a)s AND f.target_ts < %(b)s
+            AND f.target_ts IN ({good_slots_sql(GOOD_SLOT_SHARE)}))
+        SELECT j.h, count(*), avg(abs(fc - obs)), avg(abs(now - obs)),
+          sum((fc >= 5.5 AND obs >= 5.5)::int), sum((fc >= 5.5 AND obs < 5.5)::int), sum((fc < 5.5 AND obs >= 5.5)::int),
+          sum((p >= coalesce(t.thr, 0.5) AND obs >= 5.5)::int), sum((p >= coalesce(t.thr, 0.5) AND obs < 5.5)::int),
+          sum((p < coalesce(t.thr, 0.5) AND obs >= 5.5)::int),
+          sum((now >= 5.5 AND obs >= 5.5)::int), sum((now >= 5.5 AND obs < 5.5)::int), sum((now < 5.5 AND obs >= 5.5)::int),
+          sum((fc >= 6.5 AND obs >= 6.5)::int), sum((fc >= 6.5 AND obs < 6.5)::int), sum((fc < 6.5 AND obs >= 6.5)::int),
+          sum((now >= 6.5 AND obs >= 6.5)::int), sum((now >= 6.5 AND obs < 6.5)::int), sum((now < 6.5 AND obs >= 6.5)::int),
+          count(lo), sum((obs BETWEEN lo - 1e-6 AND hi + 1e-6)::int),
+          count(lo) FILTER (WHERE now >= 5.5), sum((obs BETWEEN lo - 1e-6 AND hi + 1e-6)::int) FILTER (WHERE now >= 5.5)
+        FROM j LEFT JOIN t ON t.h = j.h GROUP BY j.h ORDER BY j.h"""
+    cols = ["h", "n", "mae", "mae_naive", "jam_tp", "jam_fp", "jam_fn", "cls_tp", "cls_fp", "cls_fn",
+            "naive_jam_tp", "naive_jam_fp", "naive_jam_fn", "red_tp", "red_fp", "red_fn",
+            "naive_red_tp", "naive_red_fp", "naive_red_fn", "cov_n", "cov_in", "cov_jam_n", "cov_jam_in"]
+    return [{"day": d, **dict(zip(cols, r))} for r in conn.execute(sql, {"a": a, "b": b}).fetchall()]
+
+
+def f1(tp, fp, fn):
+    return round(2 * tp / (2 * tp + fp + fn), 4) if tp is not None and (2 * tp + fp + fn) else None
+
+
+def run(conn, today: date | None = None, days: list[date] | None = None, alert: bool = True) -> int:
+    conn.execute(DDL)
+    conn.commit()
+    today = today or datetime.now(ALMATY).date()
+    if days is None:
+        done = {r[0] for r in conn.execute("SELECT DISTINCT day FROM live_quality").fetchall()}
+        days = [today - timedelta(days=k) for k in range(MAX_DAYS, 0, -1) if today - timedelta(days=k) not in done]
+    new = []
+    for d in days:
+        rows = day_quality(conn, d)
+        if not rows:
+            continue
+        with conn.cursor() as cur:
+            for r in rows:
+                cur.execute(f"""INSERT INTO live_quality ({", ".join(r)}) VALUES ({", ".join(f"%({k})s" for k in r)})
+                                ON CONFLICT (day, h) DO UPDATE SET {", ".join(f"{k} = EXCLUDED.{k}" for k in r if k not in ("day", "h"))},
+                                  computed_at = now()""", r)
+        conn.commit()
+        new += rows
+        print(f"  live quality {d}: " + "; ".join(
+            f"h{r['h']} MAE {r['mae']:.3f} vs naive {r['mae_naive']:.3f}, jam F1 {f1(r['jam_tp'], r['jam_fp'], r['jam_fn'])}"
+            f" (cls {f1(r['cls_tp'], r['cls_fp'], r['cls_fn'])}, naive {f1(r['naive_jam_tp'], r['naive_jam_fp'], r['naive_jam_fn'])})"
+            + (f", coverage {r['cov_in'] / r['cov_n']:.3f}" if r["cov_n"] else "") for r in rows))
+    if alert and new:
+        last = max(r["day"] for r in new)
+        bad = []
+        for r in (x for x in new if x["day"] == last):
+            if r["mae"] >= r["mae_naive"]:
+                bad.append(f"+{30 * r['h']} мин: MAE модели {r['mae']:.3f} не лучше «как сейчас» {r['mae_naive']:.3f}")
+            if r["cov_n"] and r["cov_in"] / r["cov_n"] < ALERT_MIN_COVERAGE:
+                bad.append(f"+{30 * r['h']} мин: 90%-интервал покрыл только {r['cov_in'] / r['cov_n']:.0%}")
+        if bad:
+            from notify import send
+            send(f"⚠️ Качество прогноза за {last}:\n" + "\n".join(bad))
+    return len(new)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--day", type=date.fromisoformat)
+    ap.add_argument("--no-alert", action="store_true")
+    a = ap.parse_args()
+    with connect() as conn:
+        n = run(conn, days=[a.day] if a.day else None, alert=not a.no_alert)
+    print(f"live quality: {n} rows")
+
+
+if __name__ == "__main__":
+    main()

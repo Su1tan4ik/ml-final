@@ -27,8 +27,7 @@ import xgboost as xgb
 from common import ROOT
 from db import connect
 from features_v2 import (FREE, SLOT_HIST_DAYS, TARGET_ABSOLUTE, _slot_hist, build_rows, extend, interval_bounds,
-                         jam_lift, keep_red, lift_group, orange_lift,
-                         load_matrix, model_score, naive_forecast)
+                         jam_lift, keep_red, lift_group, load_matrix, model_score, naive_forecast, orange_lift)
 
 MODELS = ROOT / "models_v2"
 HISTORY_DAYS = 8          # week_ago and slot_hist_mean (SLOT_HIST_DAYS) need 7 days + horizon
@@ -82,6 +81,50 @@ def serve_scores(X, features, meta_target, cong, reg=None, cls=None, target_ts=N
     return score, p_cong, info
 
 
+# "Why this forecast": TreeSHAP contributions of the regressor grouped into reasons people read
+REASON_GROUPS = {
+    "now": ["cur", "lag_1", "lag_2", "lag_3", "diff_1", "roll_mean_6", "roll_std_6", "roll_max_6", "obs_6"],
+    "usual": ["day_ago", "week_ago", "slot_hist_mean", "slot_hist_n"],
+    "neighbours": ["nb_mean", "nb_max", "nb_mean_lag_1"],
+    "time": ["hour_sin", "hour_cos", "dow", "is_weekend", "minutes_ahead", "holiday", "school_break", "event"],
+    "road": ["highway", "dir", "oneway", "lanes", "length_m", "lat", "lon"],
+    "weather": ["temp_c", "precip_1h"],
+    "closures": ["closed", "nb_closed"],
+}
+REASON_MAX_ROWS = 20_000
+REASON_DDL = """CREATE TABLE IF NOT EXISTS forecast_reason (
+    made_at timestamptz NOT NULL, h smallint NOT NULL, edge_id integer NOT NULL, dir smallint NOT NULL,
+    reasons text NOT NULL, PRIMARY KEY (made_at, h, edge_id, dir))"""
+
+
+def reasons(reg, X, features, target, score, cur):
+    """For notable forecasts (score >= 4.5 or a change of >= 1 point): the two reason groups with
+    the largest contribution (signed, in points) + the map steps that raised the score.
+    Returns (row positions, reason strings)."""
+    if reg is None:
+        return np.array([], int), []
+    raw = model_score(reg, X, features, target)
+    base = np.where(np.isnan(cur), raw, cur)
+    pos = np.flatnonzero((score >= 4.5) | (np.abs(score - base) >= 1.0))
+    if len(pos) > REASON_MAX_ROWS:
+        pos = pos[np.argsort(-score[pos])[:REASON_MAX_ROWS]]
+    if not len(pos):
+        return pos, []
+    c = reg.get_booster().predict(xgb.DMatrix(X.iloc[pos][features]), pred_contribs=True)[:, :-1]
+    col = {f: i for i, f in enumerate(features)}
+    g = {k: c[:, [col[f] for f in v if f in col]].sum(1) for k, v in REASON_GROUPS.items() if any(f in col for f in v)}
+    keys = list(g)
+    G = np.stack([g[k] for k in keys], 1)
+    out = []
+    for i, p in enumerate(pos):
+        top = np.argsort(-np.abs(G[i]))[:2]
+        parts = [f"{keys[j]}:{G[i, j]:+.2f}" for j in top if abs(G[i, j]) >= 0.05]
+        if score[p] > raw[p] + 0.01:
+            parts.append("lift:red_now" if cur[p] >= 6.5 and score[p] >= 6.5 else "lift:classifier")
+        out.append("|".join(parts))
+    return pos, out
+
+
 def main():
     t0 = time.time()
     if not (MODELS / "meta.json").exists():
@@ -107,7 +150,7 @@ def main():
     panel = extend(panel, max(meta["horizons"]))
     hist = _slot_hist(panel.S, panel.slots)
 
-    rows, served = [], {}
+    rows, served, why = [], {}, []
     for h in meta["horizons"]:
         X = build_rows(panel, h, [t], with_target=False, hist=hist, unit_mask=mask)
         if not len(X):
@@ -131,6 +174,11 @@ def main():
             lo, hi_b = np.minimum(lo, score), np.maximum(hi_b, score)   # the served (maybe lifted) score is inside
             served[str(h)]["interval"] = "90%"
         u = panel.units.iloc[X["unit"].values]
+        try:
+            rpos, rtxt = reasons(reg, X, meta["features"], served[str(h)].get("target") or target, score, X["cur"].values)
+            why += [(hi, h, int(e), int(d), t) for e, d, t in zip(u["edge_id"].values[rpos], u["dir"].values[rpos], rtxt) if t]
+        except Exception as e:  # noqa: BLE001 — explanations must never block the forecast
+            print(f"  reasons h={h} failed: {type(e).__name__}: {e}")
         rows.append(pd.DataFrame({"made_at": hi, "target_ts": hi + timedelta(minutes=30 * h),
                                   "edge_id": u["edge_id"].values, "dir": u["dir"].values,
                                   "score": score.round(3), "p_congested": np.round(p_cong, 4),
@@ -150,6 +198,14 @@ def main():
             for r in df.itertuples(index=False):
                 row = (r.made_at, r.target_ts, int(r.edge_id), int(r.dir), float(r.score), nan(r.p_congested))
                 cp.write_row(row + ((nan(r.score_lo), nan(r.score_hi)) if has_iv else ()))
+    if why:                                     # only the latest forecast's reasons are kept
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(REASON_DDL)
+            cur.execute("DELETE FROM forecast_reason WHERE made_at <> %s", (hi,))
+            cur.execute("DELETE FROM forecast_reason WHERE made_at = %s", (hi,))
+            with cur.copy("COPY forecast_reason (made_at, h, edge_id, dir, reasons) FROM STDIN") as cp:
+                for r in why:
+                    cp.write_row(r)
     tmp = MODELS / "serving.json.tmp"           # atomic: the API may read it at any moment
     with open(tmp, "w") as f:
         json.dump({"made_at": hi.isoformat(), "horizons": served}, f, indent=2)

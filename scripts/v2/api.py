@@ -618,6 +618,52 @@ def closure_status(cid: int, status: str = Query(..., pattern="^(auto|confirmed|
 
 
 # ---------------------------------------------------------------- forecast vs reality
+REASON_TEXT = {"now": "что происходит сейчас и последние часы", "usual": "обычно в это время",
+               "neighbours": "соседние участки", "time": "время суток и день недели", "road": "тип дороги",
+               "weather": "погода", "closures": "перекрытие рядом"}
+
+
+@app.get("/api/reason")
+def reason(edge_id: int, dir: int, h: int = Query(1, ge=1, le=12)):
+    """Why the latest forecast for this segment is what it is (predict_v2.reasons)."""
+    with connect() as c:
+        if c.execute("SELECT to_regclass('forecast_reason')").fetchone()[0] is None:
+            return {"reasons": []}
+        row = c.execute("SELECT made_at, reasons FROM forecast_reason WHERE edge_id = %s AND dir = %s AND h = %s "
+                        "ORDER BY made_at DESC LIMIT 1", (edge_id, dir, h)).fetchone()
+    if not row:
+        return {"reasons": []}
+    out = []
+    for part in row[1].split("|"):
+        k, _, v = part.partition(":")
+        if k == "lift":
+            out.append({"text": "участок красный сейчас и классификатор уверен в пробке" if v == "red_now"
+                        else "классификатор пробок уверен в пробке", "points": None})
+        else:
+            out.append({"text": REASON_TEXT.get(k, k), "points": float(v)})
+    return {"made_at": row[0].isoformat(), "h": h, "reasons": out}
+
+
+@app.get("/api/live_quality")
+def live_quality(days: int = Query(30, ge=1, le=120)):
+    """Daily live quality of the short-term forecast on all segments (monitoring.py, nightly)."""
+    with connect() as c:
+        if c.execute("SELECT to_regclass('live_quality')").fetchone()[0] is None:
+            return {"daily": [], "summary": []}
+    f1 = lambda p: (f"round((2.0 * sum({p}_tp) / nullif(2 * sum({p}_tp) + sum({p}_fp) + sum({p}_fn), 0))::numeric, 3)")
+    daily = _q("""SELECT day, h, n, round(mae::numeric, 3) AS mae, round(mae_naive::numeric, 3) AS mae_naive,
+                         round(cov_in::numeric / nullif(cov_n, 0), 3) AS coverage
+                  FROM live_quality WHERE day >= current_date - %s ORDER BY day, h""", (days,))
+    summary = _q(f"""SELECT h, sum(n) AS n, count(*) AS days,
+                       round((sum(mae * n) / sum(n))::numeric, 3) AS mae, round((sum(mae_naive * n) / sum(n))::numeric, 3) AS mae_naive,
+                       {f1("jam")} AS f1_jam, {f1("cls")} AS f1_jam_classifier, {f1("naive_jam")} AS f1_jam_naive,
+                       {f1("red")} AS f1_red, {f1("naive_red")} AS f1_red_naive,
+                       round(sum(cov_in)::numeric / nullif(sum(cov_n), 0), 3) AS coverage,
+                       round(sum(cov_jam_in)::numeric / nullif(sum(cov_jam_n), 0), 3) AS coverage_jammed_now
+                     FROM live_quality WHERE day >= current_date - 7 GROUP BY h ORDER BY h""")
+    return {"daily": daily, "summary": summary}
+
+
 @app.get("/api/eval")
 def evaluation():
     """Accuracy of stored forecasts against what Yandex showed later (forecast_long.py, nightly)."""
