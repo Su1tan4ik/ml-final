@@ -33,13 +33,13 @@ from PIL import Image
 from common import REQUEST_HEADERS, TILE_URL, V2DATA, ZOOM
 from db import connect
 from pixel_map import load_map, score_tiles
+from weather import weather_for_slot
 
 CONCURRENCY = 4
 JITTER_S = (0.05, 0.25)       # random pause before each request
 RETRIES = 3
 BLOCK_LIMIT = 25              # this many 403/429 in one run -> stop (probably blocked)
 MIN_OK_SHARE = 0.8            # = features_v2.GOOD_SLOT_SHARE (slots below it are skipped in training)
-OWM_URL = "https://api.openweathermap.org/data/2.5/weather"
 
 
 def slot_now() -> datetime:
@@ -91,26 +91,6 @@ async def fetch_all(tiles, concurrency):
     return {k: im for k, im in zip(tiles, imgs) if im is not None}, st
 
 
-def fetch_weather() -> dict | None:
-    key = os.getenv("OWM_API_KEY")
-    if not key:
-        return None
-    import urllib.parse
-    import urllib.request
-    q = urllib.parse.urlencode({"q": "Almaty,KZ", "appid": key, "units": "metric"})
-    try:
-        with urllib.request.urlopen(f"{OWM_URL}?{q}", timeout=10) as r:
-            d = json.load(r)
-    except Exception as e:  # noqa: BLE001
-        print("weather failed:", e)
-        return None
-    precip = d.get("rain", {}).get("1h", 0) + d.get("snow", {}).get("1h", 0)
-    return {"temp_c": d["main"].get("temp"), "humidity": d["main"].get("humidity"),
-            "wind_ms": d.get("wind", {}).get("speed"), "precip_1h": precip,
-            "visibility": d.get("visibility"),
-            "description": (d.get("weather") or [{}])[0].get("description")}
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--from-cache", type=Path, help="score cached PNGs {z}_{x}_{y}.png, no network")
@@ -149,7 +129,7 @@ def main():
 
     pmap = load_map()
     res = score_tiles(imgs, pmap)
-    weather = None if a.from_cache else fetch_weather()
+    weather = None if a.from_cache else weather_for_slot(ts)   # Open-Meteo, OWM as fallback (weather.py)
 
     with connect() as conn, conn.cursor() as cur:
         # started_at = when downloading began (t0); finished_at = clock_timestamp() (now() is frozen per transaction)

@@ -54,7 +54,7 @@ def _shrink(sw, swx, parent, k=K_SHRINK):
 
 
 def fit_profile(S: np.ndarray, slots: pd.DatetimeIndex, asof: pd.Timestamp | None = None,
-                half_life: float = HALF_LIFE_DAYS) -> np.ndarray:
+                half_life: float = HALF_LIFE_DAYS, empty: float = FREE, bounds=(FREE, 9.5)) -> np.ndarray:
     """S [units, slots] on a regular 30-min UTC grid (NaN = no observation).
     Returns P [units, 7, 48]: expected score per local weekday (holiday = Sunday) and half-hour."""
     n = S.shape[0]
@@ -80,12 +80,34 @@ def fit_profile(S: np.ndarray, slots: pd.DatetimeIndex, asof: pd.Timestamp | Non
     # parents: unit mean -> all days -> weekday/weekend -> exact weekday
     tot_w, tot_x = sw.sum((1, 2)), swx.sum((1, 2))
     with np.errstate(invalid="ignore", divide="ignore"):
-        unit_mean = np.where(tot_w > 0, tot_x / tot_w, FREE)
+        unit_mean = np.where(tot_w > 0, tot_x / tot_w, empty)
     all_days = _shrink(sw.sum(1), swx.sum(1), unit_mean[:, None])                     # [n, 48]
     wk = np.array([0, 0, 0, 0, 0, 1, 1])                                               # Sat, Sun = weekend
     by_type = np.stack([_shrink(sw[:, wk == t].sum(1), swx[:, wk == t].sum(1), all_days) for t in (0, 1)], 1)
     P = _shrink(sw, swx, by_type[:, wk, :])                                            # [n, 7, 48]
-    return np.clip(P, FREE, 9.5).astype(np.float32)
+    return np.clip(P, *bounds).astype(np.float32)
+
+
+RED = 6.5
+
+
+def fit_red_share(S: np.ndarray, slots: pd.DatetimeIndex, asof: pd.Timestamp | None = None,
+                  half_life: float = HALF_LIFE_DAYS) -> np.ndarray:
+    """R [units, 7, 48]: recency-weighted share of past observations at that weekday / half-hour
+    with a red score (>= RED), shrunk like the profile. The mean profile smooths jams away (red on
+    2 of 4 Tuesdays becomes orange); this share says how often the segment actually was red."""
+    ind = np.where(np.isnan(S), np.nan, (S >= RED).astype(np.float32)).astype(np.float32)
+    return fit_profile(ind, slots, asof=asof, half_life=half_life, empty=0.0, bounds=(0.0, 1.0))
+
+
+RED_SHARE_THRESHOLD = 0.5   # backtest 2026-12-02 (8 forecast days, 7 M unit-hours): weekday peaks red
+                            # 0.58% -> 1.37% (reality 1.30%), red F1 0.37 -> 0.45, MAE +0.6%
+
+
+def red_lift(F: np.ndarray, Rh: np.ndarray, threshold: float = RED_SHARE_THRESHOLD) -> np.ndarray:
+    """Show a segment red when it was red on at least `threshold` of similar past days (same
+    weekday and hour, recent weeks weigh more): the mean alone turns such jams orange."""
+    return np.where(Rh >= threshold, np.maximum(F, RED), F).astype(np.float32)
 
 
 def predict_hours(P: np.ndarray, start_utc: pd.Timestamp, hours: int) -> np.ndarray:

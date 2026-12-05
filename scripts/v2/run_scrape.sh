@@ -46,6 +46,8 @@ LOCK="$M/.train.lock"   # directory lock (mkdir is atomic; flock is missing on m
   fi
   # forecast for the new slot with the current model
   [ -f "$M/meta.json" ] && { "$PY" predict_v2.py; echo "predict exit $?"; }
+  # unusual jams: red far beyond the forecast made 30 min earlier, not an everyday rush hour
+  "$PY" incidents.py | head -n 5; echo "incidents exit ${PIPESTATUS[0]}"
 
   # 3-week hourly forecast + nightly evaluation of stored forecasts: once a day after 04:00 Almaty
   # (forecast_long.py --if-missing exits at once otherwise). Background + own lock, like training.

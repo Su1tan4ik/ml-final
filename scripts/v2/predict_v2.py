@@ -26,7 +26,8 @@ import xgboost as xgb
 
 from common import ROOT
 from db import connect
-from features_v2 import (FREE, SLOT_HIST_DAYS, TARGET_ABSOLUTE, _slot_hist, build_rows, extend, jam_lift, lift_group,
+from features_v2 import (FREE, SLOT_HIST_DAYS, TARGET_ABSOLUTE, _slot_hist, build_rows, extend, interval_bounds,
+                         jam_lift, lift_group,
                          load_matrix, model_score, naive_forecast)
 
 MODELS = ROOT / "models_v2"
@@ -116,10 +117,18 @@ def main():
             cls.load_model(MODELS / f"xgb_cls_h{h}.json")
         score, p_cong, served[str(h)] = serve_scores(X, meta["features"], target, cong, reg, cls,
                                                      target_ts=hi + timedelta(minutes=30 * h))
+        lo = hi_b = np.full(len(X), np.nan)
+        if (MODELS / f"xgb_q_h{h}.json").exists():      # 90% interval (train_v2.fit_interval)
+            qm = xgb.XGBRegressor()
+            qm.load_model(MODELS / f"xgb_q_h{h}.json")
+            lo, hi_b = interval_bounds(qm, X, meta["features"])
+            lo, hi_b = np.minimum(lo, score), np.maximum(hi_b, score)   # the served (maybe lifted) score is inside
+            served[str(h)]["interval"] = "90%"
         u = panel.units.iloc[X["unit"].values]
         rows.append(pd.DataFrame({"made_at": hi, "target_ts": hi + timedelta(minutes=30 * h),
                                   "edge_id": u["edge_id"].values, "dir": u["dir"].values,
-                                  "score": score.round(3), "p_congested": np.round(p_cong, 4)}))
+                                  "score": score.round(3), "p_congested": np.round(p_cong, 4),
+                                  "score_lo": np.round(lo, 2), "score_hi": np.round(hi_b, 2)}))
     if not rows:
         print("nothing to forecast")
         return
@@ -127,10 +136,14 @@ def main():
     with connect() as conn, conn.cursor() as cur:
         cur.execute("DELETE FROM forecast WHERE made_at = %s", (hi,))
         cur.execute("DELETE FROM forecast WHERE made_at < %s", (hi - timedelta(days=FORECAST_KEEP_DAYS),))
-        with cur.copy("COPY forecast (made_at, target_ts, edge_id, dir, score, p_congested) FROM STDIN") as cp:
+        has_iv = cur.execute("SELECT count(*) FROM information_schema.columns WHERE table_name = 'forecast' "
+                             "AND column_name = 'score_lo'").fetchone()[0] > 0   # migrate_004
+        nan = lambda x: None if np.isnan(x) else float(x)
+        cols = "made_at, target_ts, edge_id, dir, score, p_congested" + (", score_lo, score_hi" if has_iv else "")
+        with cur.copy(f"COPY forecast ({cols}) FROM STDIN") as cp:
             for r in df.itertuples(index=False):
-                cp.write_row((r.made_at, r.target_ts, int(r.edge_id), int(r.dir), float(r.score),
-                              None if np.isnan(r.p_congested) else float(r.p_congested)))
+                row = (r.made_at, r.target_ts, int(r.edge_id), int(r.dir), float(r.score), nan(r.p_congested))
+                cp.write_row(row + ((nan(r.score_lo), nan(r.score_hi)) if has_iv else ()))
     tmp = MODELS / "serving.json.tmp"           # atomic: the API may read it at any moment
     with open(tmp, "w") as f:
         json.dump({"made_at": hi.isoformat(), "horizons": served}, f, indent=2)

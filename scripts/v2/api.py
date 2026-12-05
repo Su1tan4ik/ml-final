@@ -77,8 +77,8 @@ def _scores_sql(ts: datetime, h: int) -> str:
     """Subquery (edge_id, dir, score): observations (h=0) or forecast made at ts for ts+h*30min.
     Values are server-side (ts from DB, h validated int) — not user strings."""
     if h == 0:
-        return f"SELECT edge_id, dir, score FROM traffic_obs WHERE ts = '{ts.isoformat()}'"
-    return (f"SELECT edge_id, dir, score FROM forecast WHERE made_at = '{ts.isoformat()}' "
+        return f"SELECT edge_id, dir, score, NULL::real AS lo, NULL::real AS hi FROM traffic_obs WHERE ts = '{ts.isoformat()}'"
+    return (f"SELECT edge_id, dir, score, score_lo AS lo, score_hi AS hi FROM forecast WHERE made_at = '{ts.isoformat()}' "
             f"AND target_ts = '{ts.isoformat()}'::timestamptz + interval '{30 * int(h)} minutes'")
 
 
@@ -113,8 +113,8 @@ def _at_source(cur, at: datetime):
         slot -= timedelta(minutes=slot.minute % 30)
         cur.execute("SELECT 1 FROM forecast WHERE made_at = %s AND target_ts = %s LIMIT 1", (made, slot))
         if cur.fetchone():               # within the short-term horizons: the model, not the 3-week profile
-            return (f"SELECT edge_id, dir, score FROM forecast WHERE made_at = '{made.isoformat()}' "
-                    f"AND target_ts = '{slot.isoformat()}'",
+            return (f"SELECT edge_id, dir, score, score_lo AS lo, score_hi AS hi FROM forecast "
+                    f"WHERE made_at = '{made.isoformat()}' AND target_ts = '{slot.isoformat()}'",
                     {"kind": "short_forecast", "ts": slot.isoformat(), "made_at": made.isoformat(),
                      "h": int((slot - made) // timedelta(minutes=30))})
     cur.execute("SELECT made_on, start_ts, hours FROM forecast_long_run ORDER BY made_on DESC LIMIT 1")
@@ -126,7 +126,8 @@ def _at_source(cur, at: datetime):
     if not 1 <= k <= hours:
         raise HTTPException(404, f"outside the forecast range ({start:%Y-%m-%d %H:%M} UTC + {hours} h)")
     hour = start + timedelta(hours=k - 1)
-    return (f"SELECT edge_id, dir, score[{k}] / 100.0 AS score FROM forecast_long WHERE made_on = '{made_on}'",
+    return (f"SELECT edge_id, dir, score[{k}] / 100.0 AS score, NULL::real AS lo, NULL::real AS hi "
+            f"FROM forecast_long WHERE made_on = '{made_on}'",
             {"kind": "long_forecast", "ts": hour.isoformat(), "made_on": str(made_on)})
 
 
@@ -206,6 +207,7 @@ def traffic(ts: datetime | None = None, h: int = Query(0, ge=0, le=12), at: date
                          'geometry', ST_AsGeoJSON(CASE WHEN o.dir = -1 THEN ST_Reverse(e.geom) ELSE e.geom END, 6)::json,
                          'properties', json_build_object('edge_id', e.edge_id, 'dir', o.dir,
                                        'score', round(o.score::numeric, 2), 'closed', z.edge_id IS NOT NULL,
+                                       'lo', round(o.lo::numeric, 2), 'hi', round(o.hi::numeric, 2),
                                        'name', e.name, 'highway', e.highway))), '[]'::json))
                 FROM (""" + src + """) o JOIN road_edge e USING (edge_id)
                 LEFT JOIN (""" + closed + """) z ON z.edge_id = e.edge_id""", (desc["ts"], json.dumps(desc)))
@@ -223,6 +225,7 @@ def traffic(ts: datetime | None = None, h: int = Query(0, ge=0, le=12), at: date
                      'geometry', ST_AsGeoJSON(CASE WHEN o.dir = -1 THEN ST_Reverse(e.geom) ELSE e.geom END, 6)::json,
                      'properties', json_build_object('edge_id', e.edge_id, 'dir', o.dir,
                                    'score', round(o.score::numeric, 2), 'closed', z.edge_id IS NOT NULL,
+                                   'lo', round(o.lo::numeric, 2), 'hi', round(o.hi::numeric, 2),
                                    'name', e.name, 'highway', e.highway))), '[]'::json))
             FROM (""" + src + """) o JOIN road_edge e USING (edge_id)
             LEFT JOIN (""" + closed + """) z ON z.edge_id = e.edge_id""", (ts, h))
@@ -275,7 +278,8 @@ NEAREST_SQL = """SELECT node_id FROM road_node
 
 def _route(cur, a, b, ts, mode, h=0, src=None, when=None):
     if src is None:
-        src = _scores_sql(ts, h) if ts else "SELECT 0 AS edge_id, 0 AS dir, 1.5::real AS score WHERE false"
+        src = _scores_sql(ts, h) if ts else ("SELECT 0 AS edge_id, 0 AS dir, 1.5::real AS score, NULL::real AS lo, "
+                                             "NULL::real AS hi WHERE false")
     edges_sql = ROUTE_EDGES_SQL.format(mode=mode, src=src, closed=_closed_sql(when))
     cur.execute("""
         WITH p AS (SELECT * FROM pgr_dijkstra(%s, %s::bigint, %s::bigint, directed => true)),
@@ -285,18 +289,27 @@ def _route(cur, a, b, ts, mode, h=0, src=None, when=None):
                  e.length_m / (free_speed_ms(e.highway) * congestion_factor(coalesce(
                      CASE WHEN p.node = e.source THEN f.score ELSE r.score END, bb.score))) AS t_s,
                  e.length_m / free_speed_ms(e.highway) AS t_free,
+                 -- the same path if every segment came out at the low / high end of its 90% interval
+                 e.length_m / (free_speed_ms(e.highway) * congestion_factor(coalesce(
+                     CASE WHEN p.node = e.source THEN coalesce(f.lo, f.score) ELSE coalesce(r.lo, r.score) END,
+                     coalesce(bb.lo, bb.score)))) AS t_lo,
+                 e.length_m / (free_speed_ms(e.highway) * congestion_factor(coalesce(
+                     CASE WHEN p.node = e.source THEN coalesce(f.hi, f.score) ELSE coalesce(r.hi, r.score) END,
+                     coalesce(bb.hi, bb.score)))) AS t_hi,
                  CASE WHEN p.node = e.source THEN e.geom ELSE ST_Reverse(e.geom) END AS g
           FROM p JOIN road_edge e ON e.edge_id = p.edge
           LEFT JOIN (""" + src + """) f  ON f.edge_id = e.edge_id AND f.dir = 1
           LEFT JOIN (""" + src + """) r  ON r.edge_id = e.edge_id AND r.dir = -1
           LEFT JOIN (""" + src + """) bb ON bb.edge_id = e.edge_id AND bb.dir = 0)
-        SELECT ST_AsGeoJSON(ST_LineMerge(ST_Collect(g ORDER BY seq)), 6), sum(length_m), sum(t_s), sum(t_free), count(*)
+        SELECT ST_AsGeoJSON(ST_LineMerge(ST_Collect(g ORDER BY seq)), 6), sum(length_m), sum(t_s), sum(t_free), count(*),
+               sum(t_lo), sum(t_hi)
         FROM seg""", (edges_sql, a, b))
-    g, length, t, t_free, n = cur.fetchone()
+    g, length, t, t_free, n, t_lo, t_hi = cur.fetchone()
     if not g:
         return None
     return {"geometry": json.loads(g), "length_km": round(length / 1000, 2),
-            "time_min": round(t / 60, 1), "time_free_min": round(t_free / 60, 1), "edges": n}
+            "time_min": round(t / 60, 1), "time_free_min": round(t_free / 60, 1), "edges": n,
+            "time_min_lo": round(t_lo / 60, 1), "time_min_hi": round(t_hi / 60, 1)}
 
 
 @app.get("/api/route")
@@ -323,6 +336,51 @@ def route(a_lat: float, a_lon: float, b_lat: float, b_lon: float, ts: datetime |
     if not out["shortest"]:
         raise HTTPException(404, "no route between these points")
     return out
+
+
+@app.get("/api/departure")
+def departure(a_lat: float, a_lon: float, b_lat: float, b_lon: float):
+    """When to leave: the fastest route A -> B for leaving now and in 30 / 60 / 90 / 120 min, each
+    on the latest model forecast for that moment (the whole trip uses the forecast for the departure
+    time — fine for trips within about one forecast step). best = the departure with the least time."""
+    with connect() as c, c.cursor() as cur:
+        cur.execute(NEAREST_SQL, (a_lon, a_lat)); a = cur.fetchone()[0]
+        cur.execute(NEAREST_SQL, (b_lon, b_lat)); b = cur.fetchone()[0]
+        made = _slot(cur, None, 1)
+        if made is None:
+            raise HTTPException(404, "no forecast yet")
+        cur.execute("SELECT DISTINCT (extract(epoch FROM target_ts - made_at) / 1800)::int FROM forecast "
+                    "WHERE made_at = %s ORDER BY 1", (made,))
+        hs = [0] + [r[0] for r in cur.fetchall()]
+        options = []
+        for h in hs:
+            when = made + timedelta(minutes=30 * h)
+            r = _route(cur, a, b, made, "time", h, when=when)
+            if r:
+                options.append({"h": h, "depart": when.isoformat(), "time_min": r["time_min"],
+                                "time_min_lo": r["time_min_lo"], "time_min_hi": r["time_min_hi"],
+                                "length_km": r["length_km"], "source": "observed" if h == 0 else "forecast"})
+    if not options:
+        raise HTTPException(404, "no route between these points")
+    best = min(options, key=lambda o: o["time_min"])
+    return {"made_at": made.isoformat(), "options": options, "best": best,
+            "saving_min": round(options[0]["time_min"] - best["time_min"], 1)}
+
+
+@app.get("/api/incidents")
+def incidents(at: datetime | None = None, hours: float = Query(2, gt=0, le=72)):
+    """Unusual jams seen in the `hours` before `at` (default: now) — points for the map + list."""
+    at = at or datetime.now(timezone.utc)
+    with connect() as c:
+        if c.execute("SELECT to_regclass('incident')").fetchone()[0] is None:
+            return {"type": "FeatureCollection", "features": [], "items": []}
+    items = _q("""SELECT id, ts, street, length_m, obs, forecast, lat, lon, cardinality(edge_ids) AS edges
+                  FROM incident WHERE ts <= %s AND ts > %s - make_interval(secs => %s)
+                  ORDER BY ts DESC, length_m DESC""", (at, at, hours * 3600))
+    feats = [{"type": "Feature", "geometry": {"type": "Point", "coordinates": [i["lon"], i["lat"]]},
+              "properties": {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in i.items()
+                             if k not in ("lat", "lon")}} for i in items]
+    return {"type": "FeatureCollection", "features": feats, "items": items}
 
 
 # ---------------------------------------------------------------- dashboard tabs

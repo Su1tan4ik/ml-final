@@ -272,6 +272,139 @@ def test_closure_gate():
     print("ok: closure features used only with >= 5 closures in the train period")
 
 
+def test_directed_neighbours():
+    """Road 1 -> 2 -> 3 -> 4: edge 10 = 1-2 (both directions seen), 11 = 2-3 (both), 12 = 3-4 one-way."""
+    from features_v2 import _directed, _hop2
+    units = pd.DataFrame({"edge_id": [10, 10, 11, 11, 12], "dir": [1, -1, 1, -1, 0],
+                          "source": [1, 1, 2, 2, 3], "target": [2, 2, 3, 3, 4], "oneway": [0, 0, 0, 0, 1]})
+    down, up = _directed(units)
+    D = lambda u: set(down[u].indices)
+    U = lambda u: set(up[u].indices)
+    assert D(0) == {2} and U(0) == set()          # 1->2 flows into 2->3; nothing enters at node 1
+    assert D(2) == {4} and U(2) == {0}            # 2->3 flows into one-way 3->4; fed by 1->2
+    assert D(3) == {1} and U(3) == set()          # 3->2 flows into 2->1 (the one-way 3->4 cannot feed it)
+    assert D(4) == set() and U(4) == {2}          # one-way 3->4: fed by 2->3 only, own edge never counts
+    adj = _adjacency(units.assign(dir=0))
+    h2 = _hop2(adj)
+    assert set(h2[0].indices) == {4} and 2 not in set(h2[0].indices)   # edge 12 is two junctions from edge 10
+    print("ok: downstream / upstream neighbours follow the direction of travel; 2-hop ring")
+
+
+def test_interval():
+    """90% interval: quantile model + conformal offset from the model file; coverage on synthetic test."""
+    from features_v2 import interval_bounds
+
+    class _Q(_FakeReg):
+        def predict(self, X):
+            return np.column_stack([np.full(len(X), -0.5), np.full(len(X), 1.0)])
+    X = pd.DataFrame({"cur": [3.0, np.nan, 9.0], "slot_hist_mean": [3.0, 4.0, 9.0]})
+    lo, hi = interval_bounds(_Q(0, {"conformal_qhat": "0.25"}), X, ["cur"])
+    np.testing.assert_allclose(lo, [2.25, 3.25, 8.25])
+    np.testing.assert_allclose(hi, [4.25, 5.25, 9.5])           # clipped to the scale
+    p = sticky_panel(n_units=1500)
+    with tempfile.TemporaryDirectory() as d:
+        rep = run(p, [1], out=Path(d))
+        iv = rep["horizons"]["1"]["interval"]
+        cov = iv["test"]["all"]["coverage"]
+        assert 0.85 <= cov <= 0.97, iv                         # conformal: ~90% on held-out time
+        assert iv["serve"] == (Path(d) / "xgb_q_h1.json").exists()
+    print(f"ok: 90% interval — conformal offset from the model file; synthetic test coverage {cov}, "
+          f"mean width {iv['test']['all']['mean_width']}")
+
+
+def test_incidents():
+    """Unusual jams: far above the forecast and its interval, not red at this time on most days."""
+    from incidents import episodes, flag_units
+    df = pd.DataFrame({"obs": [8.0, 8.0, 8.0, 8.0, 6.0, 8.0],
+                       "fc": [3.0, 6.0, 3.0, 3.0, 2.0, 3.0],
+                       "hi": [np.nan, np.nan, 8.5, 5.0, np.nan, 5.0],
+                       "red_days": [0, 0, 0, 3, 0, np.nan]})
+    # ok | jump too small | inside the interval | everyday jam | not red | no history = not recurrent
+    np.testing.assert_array_equal(flag_units(df), [True, False, False, False, False, True])
+    edges = pd.DataFrame({"edge_id": [1, 2, 3, 4], "source": [10, 11, 20, 12], "target": [11, 12, 21, 13]})
+    assert sorted(episodes(edges)) == [[1, 2, 4], [3]]   # 1-2-4 share nodes, 3 is elsewhere
+    print("ok: unusual jams — rule per segment and grouping of adjacent segments")
+
+
+def test_red_share():
+    """3-week forecast: a segment red on 3 of the last 4 Tuesdays at 18:00 has a mean that is only
+    orange, but its (recency-weighted, shrunk) red share is over 0.5, so it is shown red; a single
+    red Tuesday three weeks ago is not."""
+    from long_profile import fit_profile, fit_red_share, predict_hours, red_lift
+    slots = pd.date_range("2026-11-02 19:00", periods=48 * 28, freq="30min", tz="UTC")   # 4 weeks
+    S = np.full((3, len(slots)), 1.5, np.float32)
+    loc = slots + pd.Timedelta(hours=5)
+    tue18 = np.flatnonzero((loc.day_of_week == 1) & (loc.hour == 18))
+    weeks = np.asarray((loc[tue18] - loc[0]).days // 7)
+    S[0, tue18[np.isin(weeks, [1, 2, 3])]] = 8.0          # unit 0: red on the 3 most recent Tuesdays
+    S[1, tue18[weeks == 0]] = 8.0                          # unit 1: red on the oldest Tuesday only
+    asof = slots[-1]
+    P, R = fit_profile(S, slots, asof=asof), fit_red_share(S, slots, asof=asof)
+    start = pd.Timestamp("2026-12-01 13:00", tz="UTC")     # Tuesday 18:00 Almaty
+    F, Rh = predict_hours(P, start, 1)[:, 0], predict_hours(R, start, 1)[:, 0]
+    assert 3.5 < F[0] < 6.5 and Rh[0] >= 0.5 and Rh[1] < 0.5 and Rh[2] == 0
+    lifted = red_lift(F[:, None], Rh[:, None])[:, 0]
+    assert lifted[0] >= 6.5 and lifted[1] == F[1] and lifted[2] == F[2]
+    print(f"ok: 3-week forecast — mean {F[0]:.1f} (orange) but red share {Rh[0]:.2f} -> shown red")
+
+
+def test_closures_llm_mapping():
+    """Claude's JSON (closures_llm) -> closures matched to graph streets; no API call."""
+    from datetime import date, time as dtime
+    from closures import Closure, StreetKey, find_streets
+    from closures_llm import SCHEMA, to_closures
+    index = {"абай|avenue": StreetKey("абай", "avenue", ["проспект Абая"], 9000.0),
+             "абай|street": StreetKey("абай", "street", ["улица Абая"], 900.0),
+             "сейфуллин|avenue": StreetKey("сейфуллин", "avenue", ["проспект Сейфуллина"], 7000.0),
+             "достык|avenue": StreetKey("достык", "avenue", ["проспект Достык"], 6000.0)}
+    res = {"closures": [
+        {"street": "Абая", "street_type": "avenue", "from_street": "Сейфуллина", "to_street": "Достык",
+         "at_junction_with": "", "starts_on": "2026-12-05", "ends_on": "2026-12-07", "time_from": "23:00",
+         "time_to": "06:00", "kind": "full", "evidence": "проспект Абая от Сейфуллина до Достык"},
+        {"street": "Сейфуллина", "street_type": "avenue", "from_street": "Абая", "to_street": "",
+         "at_junction_with": "", "starts_on": "", "ends_on": "", "time_from": "", "time_to": "",
+         "kind": "partial", "evidence": "сужение"},
+        {"street": "Несуществующая", "street_type": "street", "from_street": "", "to_street": "",
+         "at_junction_with": "", "starts_on": "2026-12-05", "ends_on": "", "time_from": "", "time_to": "",
+         "kind": "full", "evidence": "?"}]}
+    cs = to_closures(res, index, find_streets, Closure)
+    assert len(cs) == 2                                      # an unknown street is dropped
+    a, b = cs
+    assert a.street.best.names[0] == "проспект Абая"        # the type word picks the avenue
+    assert a.from_street.best.key == "сейфуллин" and a.to_street.best.key == "достык"
+    assert (a.starts_on, a.ends_on, a.time_from, a.time_to) == (date(2026, 12, 5), date(2026, 12, 7),
+                                                                dtime(23, 0), dtime(6, 0))
+    assert a.confidence == 0.9 and a.kind == "full"
+    assert b.from_street is None and b.to_street is None    # half a section is not a section
+    assert b.kind == "partial" and b.starts_on is None and b.confidence == 0.55
+    assert SCHEMA["properties"]["closures"]["items"]["additionalProperties"] is False
+    print("ok: Claude's closure JSON -> graph streets, section only with both ends, dates and hours parsed")
+
+
+def test_long_correction_applies_48h():
+    """The 1-2 day correction changes only the first CORRECT_HOURS hours of the 3-week forecast."""
+    import long_ml
+    from long_profile import fit_profile, predict_hours
+
+    class Plus:                                            # stands in for the nightly model: +0.5
+        def predict(self, X):
+            return np.full(len(X), 0.5)
+    p = synthetic_panel(n_units=40, days=9)
+    start = (p.slots[-1] + pd.Timedelta(minutes=30)).ceil("h")
+    P = fit_profile(p.S, p.slots, asof=p.slots[-1])
+    F = predict_hours(P, start, 72)
+    G = long_ml.apply_correction(Plus(), p.S, p.slots, p.units["highway"].values.astype(int), start, P, F)
+    # the nightly run passes times from the DB (datetime.timezone.utc, not pandas' UTC): must not fail
+    from datetime import timezone as _tz
+    model, rep = long_ml.fit_correction(p.S, p.slots, p.units["highway"].values.astype(int),
+                                        start.to_pydatetime().replace(tzinfo=_tz.utc))
+    assert "serve" in rep
+    h = long_ml.CORRECT_HOURS
+    np.testing.assert_allclose(G[:, :h], np.clip(F[:, :h] + 0.5, 1.5, 9.5), rtol=1e-6)
+    np.testing.assert_array_equal(G[:, h:], F[:, h:])
+    print(f"ok: 1-2 day correction touches only the first {h} hours of the 3-week forecast")
+
+
 def test_weather_frame():
     """Real weather rows (float64 / Decimal from the DB) must fit the float32 frame."""
     from decimal import Decimal
@@ -348,6 +481,12 @@ if __name__ == "__main__" and "--db" not in __import__("sys").argv:
     test_jam_lift_serving()
     test_peak_hours()
     test_weather_frame()
+    test_interval()
+    test_incidents()
+    test_red_share()
+    test_closures_llm_mapping()
+    test_long_correction_applies_48h()
+    test_directed_neighbours()
     test_closure_features()
     test_closure_gate()
     test_sticky_city()

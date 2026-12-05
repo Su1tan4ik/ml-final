@@ -23,9 +23,10 @@ from datetime import date, datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
 
+from common import ROOT
 from db import connect
 from features_v2 import ALMATY_UTC_OFFSET, GOOD_SLOT_SHARE, good_slots_sql, load_matrix
-from long_profile import fit_profile, hourly_actual, predict_hours
+from long_profile import RED_SHARE_THRESHOLD, fit_profile, fit_red_share, hourly_actual, predict_hours, red_lift
 
 HISTORY_DAYS = 56
 HOURS = 21 * 24
@@ -33,7 +34,8 @@ RUN_AFTER_LOCAL_HOUR = 4        # after the 03:00 retrain
 EVAL_SAMPLE = 10                # evaluate units with edge_id % EVAL_SAMPLE = 0
 EVAL_MAX_DAYS = 30              # look back this many target days for missing evaluations
 CONGESTED = 5.5
-METHOD = "profile v1: recency-weighted weekday x half-hour, shrinkage, KZ holidays = Sunday"
+METHOD = ("profile v2: recency-weighted weekday x half-hour, shrinkage, KZ holidays = Sunday; "
+          f"red where red on >= {RED_SHARE_THRESHOLD:.0%} of similar days")
 ALMATY = timezone(timedelta(hours=ALMATY_UTC_OFFSET))
 
 
@@ -47,6 +49,24 @@ def day_bounds_utc(d: date) -> tuple[datetime, datetime]:
 
 
 # ------------------------------------------------------------------ forecast
+def _ml_correction(p, P, F, start):
+    """Nightly model correcting the profile 1-2 days ahead from recent deviations; trained and checked
+    on a 10% sample of units, used only if it beat the profile on the last two forecast days."""
+    import json
+    import long_ml
+    try:
+        keep = (p.units["edge_id"].values % 10 == 0) & (~np.isnan(p.S)).any(1)
+        hw = p.units["highway"].values.astype(int)
+        model, rep = long_ml.fit_correction(p.S[keep], p.slots, hw[keep], pd.Timestamp(start))
+        print(f"  long ML correction: {rep}")
+        (ROOT / "models_v2").mkdir(exist_ok=True)
+        json.dump({**rep, "start": str(start)}, open(ROOT / "models_v2" / "long_ml_report.json", "w"), indent=2)
+        return F if model is None else long_ml.apply_correction(model, p.S, p.slots, hw, pd.Timestamp(start), P, F)
+    except Exception as e:  # noqa: BLE001 — the profile forecast must still be written
+        print(f"  long ML correction failed, profile only: {type(e).__name__}: {e}")
+        return F
+
+
 def make_forecast(conn, made_on: date, dry: bool = False, asof: datetime | None = None,
                   method: str = METHOD) -> dict:
     """asof=None: from the latest observed slot. asof=t (backfill): use only data before t, as if
@@ -60,8 +80,12 @@ def make_forecast(conn, made_on: date, dry: bool = False, asof: datetime | None 
         raise SystemExit("no observations yet")
     p = load_matrix(conn, hi - timedelta(days=HISTORY_DAYS), hi, min_ok_share=GOOD_SLOT_SHARE)
     P = fit_profile(p.S, p.slots, asof=pd.Timestamp(hi))
+    R = fit_red_share(p.S, p.slots, asof=pd.Timestamp(hi))
     start = (pd.Timestamp(hi) + pd.Timedelta(minutes=30)).ceil("h")
     F = predict_hours(P, start, HOURS)
+    if asof is None:                         # live daily run: ML correction of the next 48 h (long_ml.py)
+        F = _ml_correction(p, P, F, start)
+    F = red_lift(F, predict_hours(R, start, HOURS))
     arr = np.round(F * 100).astype(np.int16)
     info = {"made_on": made_on, "made_at": hi, "start_ts": start.to_pydatetime(), "hours": HOURS,
             "units": int(len(p.units)), "history_from": p.slots[0].to_pydatetime(),

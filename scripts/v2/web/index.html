@@ -113,6 +113,7 @@
       <label id="err-row" style="display:block;margin-top:4px"><input type="checkbox" id="at-err"> показать ошибку прогноза (прогноз − факт)</label>
     </div>
     <label style="display:block;margin-top:6px"><input type="checkbox" id="show-cl" checked> перекрытия <span class="sw" style="background:#ff3df5"></span><span id="cl-count" class="muted"></span></label>
+    <label style="display:block;margin-top:2px" title="участок покраснел намного сильнее прогноза, и в это время он обычно не красный"><input type="checkbox" id="show-inc" checked> необычные пробки <span class="sw" style="background:#a855f7"></span><span id="inc-count" class="muted"></span></label>
     <div class="legend" id="legend-score" style="margin-top:6px">
       <span style="background:var(--g)"></span>свободно <span style="background:var(--y)"></span>
       <span style="background:var(--o)"></span><span style="background:var(--r)"></span>
@@ -127,6 +128,7 @@
     </div>
     <div style="margin-top:8px;padding-top:8px;border-top:1px solid #333">
       <button id="route-btn">Маршрут A → B</button> <button id="reset">сброс</button>
+      <button id="depart-btn" hidden>Когда выехать?</button>
       <div id="route-hint" class="muted" style="margin-top:6px">Клик по улице — информация и прогноз.</div>
       <div id="route-info" style="margin-top:6px"></div>
     </div>
@@ -387,14 +389,23 @@ map.on('load', async () => {
   map.addSource('hl', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
   map.addLayer({ id: 'hl', type: 'line', source: 'hl', paint: { 'line-color': '#ffffff', 'line-width': 7, 'line-opacity': .35 } });
   map.addSource('routes', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+  // dark casing under both routes so they stand out on any traffic colour
+  map.addLayer({ id: 'route-casing', type: 'line', source: 'routes', layout: { 'line-cap': 'round', 'line-join': 'round' },
+                 paint: { 'line-color': '#0b0f14', 'line-width': 10, 'line-opacity': .75 } });
   map.addLayer({ id: 'route-short', type: 'line', source: 'routes', filter: ['==', ['get', 'kind'], 'shortest'],
-                 paint: { 'line-color': '#bbbbbb', 'line-width': 5, 'line-opacity': .55, 'line-dasharray': [2, 1] } });
+                 layout: { 'line-join': 'round' },
+                 paint: { 'line-color': '#ffffff', 'line-width': 4, 'line-opacity': .95, 'line-dasharray': [1.6, 1.2] } });
   map.addLayer({ id: 'route-fast', type: 'line', source: 'routes', filter: ['==', ['get', 'kind'], 'fastest'],
-                 paint: { 'line-color': '#3d8bff', 'line-width': 5, 'line-opacity': .9 } });
+                 layout: { 'line-cap': 'round', 'line-join': 'round' },
+                 paint: { 'line-color': '#3d8bff', 'line-width': 5, 'line-opacity': .95, 'line-offset': 2 } });
   map.addSource('closures', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
   map.addLayer({ id: 'closures', type: 'line', source: 'closures',
                  paint: { 'line-color': '#ff3df5', 'line-width': ['interpolate', ['linear'], ['zoom'], 11, 2, 15, 6],
                           'line-dasharray': [1.5, 1], 'line-opacity': ['case', ['>=', ['get', 'confidence'], 0.6], 0.95, 0.5] } });
+  map.addSource('incidents', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+  map.addLayer({ id: 'incidents', type: 'circle', source: 'incidents',
+                 paint: { 'circle-radius': ['interpolate', ['linear'], ['zoom'], 11, 5, 15, 9], 'circle-color': '#a855f7',
+                          'circle-stroke-color': '#ffffff', 'circle-stroke-width': 2 } });
   map.addLayer({ id: 'labels', type: 'raster', source: 'labels' });
   const hz = await api('/api/horizons');
   hz.horizons.filter(h => h > 0).forEach(h => $('h').add(new Option(`прогноз +${30 * h} мин`, h)));
@@ -407,6 +418,7 @@ map.on('load', async () => {
   $('at-err').onchange = applyColors;
   $('at-clear').onclick = () => { $('at').value = ''; loadTraffic(); if (pts.length === 2) drawRoute(); };
   $('show-cl').onchange = () => map.setLayoutProperty('closures', 'visibility', $('show-cl').checked ? 'visible' : 'none');
+  $('show-inc').onchange = () => map.setLayoutProperty('incidents', 'visibility', $('show-inc').checked ? 'visible' : 'none');
   loadTraffic();
   map.on('mouseenter', 'traffic', () => map.getCanvas().style.cursor = 'pointer');
   map.on('mouseleave', 'traffic', () => map.getCanvas().style.cursor = '');
@@ -453,6 +465,15 @@ async function loadTraffic() {
     : `срез: ${local(fc.ts)}${H() ? ` · прогноз +${30 * H()} мин` : ''} · ${int(fc.features.length)} участков`;
   const when = at || new Date(new Date(fc.ts).getTime() + 30 * 60000 * (src ? 0 : H()));
   loadMapClosures(when);
+  loadMapIncidents(at && !isPast(at) ? null : (at || new Date()));
+}
+async function loadMapIncidents(when) {
+  if (!when) { map.getSource('incidents').setData({ type: 'FeatureCollection', features: [] }); $('inc-count').textContent = ''; return; }
+  try {
+    const d = await api(`/api/incidents?at=${when.toISOString()}&hours=2`);
+    map.getSource('incidents').setData({ type: 'FeatureCollection', features: d.features });
+    $('inc-count').textContent = ` · за 2 ч: ${d.features.length}`;
+  } catch (e) { $('inc-count').textContent = ''; }
 }
 async function loadMapClosures(when) {
   try {
@@ -472,6 +493,15 @@ map.on('click', async e => {
     return;
   }
   const box = [[e.point.x - 4, e.point.y - 4], [e.point.x + 4, e.point.y + 4]];
+  const inc = map.getLayer('incidents') ? map.queryRenderedFeatures(box, { layers: ['incidents'] })[0] : null;
+  if (inc) {
+    const q = inc.properties;
+    new maplibregl.Popup({ maxWidth: '280px' }).setLngLat(e.lngLat).setHTML(
+      `<b>⚠️ Необычная пробка${q.street ? `: ${esc(q.street)}` : ''}</b><br>` +
+      `в ${hm(q.ts)}: балл <b style="color:${scoreCol(q.obs)}">${q.obs}</b>, а прогноз за 30 мин до этого был ${q.forecast}<br>` +
+      `<span class="muted">${q.length_m} м дороги · в это время участок обычно не красный. Причина неизвестна: авария, поломка, работы…</span>`).addTo(map);
+    return;
+  }
   const cf = map.getLayer('closures') ? map.queryRenderedFeatures(box, { layers: ['closures'] })[0] : null;
   if (cf) {
     const q = cf.properties;
@@ -491,6 +521,7 @@ map.on('click', async e => {
         (p.obs == null ? '<span class="muted">нет</span>' : `<b style="color:${scoreCol(p.obs)}">${p.obs}</b> · ошибка ${p.err > 0 ? '+' : ''}${p.err}`) +
         ` <span class="muted">(${local(TRAFFIC.ts)})</span>`
       : `балл <b style="color:${scoreCol(p.score)}">${p.score}</b>${AT() ? ` (${TRAFFIC.source.kind === 'observed' ? 'было' : 'прогноз'} на ${local(TRAFFIC.ts)})` : H() ? ` (прогноз +${30 * H()} мин)` : ''}`) +
+    (p.lo != null && p.hi != null && p.hi - p.lo >= 0.05 ? `<br><span class="muted">с вероятностью 90%: от ${p.lo} до ${p.hi}</span>` : '') +
     (p.closed === true ? `<br><b>⛔ участок перекрыт</b> <span class="muted">(объявление в Telegram) — проезда в это время не ожидается, маршрут его объезжает</span>` : '') +
     (p.name ? `<br><a onclick='openStreet(${JSON.stringify(p.name)})'>история и прогноз улицы →</a>` : '')).addTo(map);
 });
@@ -511,14 +542,36 @@ async function drawRoute() {
     ['shortest', 'fastest'].filter(k => d[k]).map(k => ({ type: 'Feature', geometry: d[k].geometry, properties: { kind: k } })) });
   const s = d.shortest, f = d.fastest;
   $('route-info').innerHTML =
-    `<div><span class="sw" style="background:#3d8bff"></span><b>быстрый с учётом пробок:</b> ${f.length_km} км · ${f.time_min} мин</div>` +
-    `<div><span class="sw" style="background:#bbb"></span>кратчайший: ${s.length_km} км · ${s.time_min} мин</div>` +
+    `<div><span class="sw" style="background:#3d8bff"></span><b>быстрый с учётом пробок:</b> ${f.length_km} км · ${f.time_min} мин` +
+    (f.time_min_hi - f.time_min_lo >= 0.5 ? ` <span class="muted">(от ${f.time_min_lo} до ${f.time_min_hi} мин)</span>` : '') + `</div>` +
+    (JSON.stringify(s.geometry) === JSON.stringify(f.geometry)
+      ? `<div class="muted">кратчайший маршрут совпадает с быстрым</div>`
+      : `<div><span class="sw" style="background:#fff;outline:2px solid #0b0f14"></span>кратчайший (белый пунктир): ${s.length_km} км · ${s.time_min} мин</div>`) +
     `<div class="muted">без пробок было бы ${f.time_free_min} мин · время по условным скоростям` +
     (d.source ? ` · ${d.source.kind === 'observed' ? 'по факту' : 'по прогнозу'} на ${local(d.ts)}` : '') +
     (d.closed_edges ? ` · объезд перекрытий (${d.closed_edges} участков)` : '') + `</div>`;
+  $('depart-btn').hidden = !!at;          // "when to leave" compares the next 2 hours from now
 }
+$('depart-btn').onclick = async () => {
+  if (pts.length !== 2) return;
+  const [a, b] = pts;
+  const box = document.createElement('div');
+  box.className = 'muted'; box.textContent = 'считаю время выезда…';
+  $('route-info').appendChild(box);
+  try {
+    const d = await api(`/api/departure?a_lat=${a.lat}&a_lon=${a.lng}&b_lat=${b.lat}&b_lon=${b.lng}`);
+    const row = o => `<tr${o === d.best ? ' style="font-weight:600"' : ''}><td>${o.h ? `в ${hm(o.depart)}` : 'сейчас'}</td>` +
+      `<td class="n">${o.time_min} мин</td><td class="n muted">${o.time_min_hi - o.time_min_lo >= 0.5 ? `${o.time_min_lo}–${o.time_min_hi}` : ''}</td></tr>`;
+    box.className = '';
+    box.innerHTML = `<div style="margin-top:6px"><b>Когда выехать</b> <span class="muted">(по прогнозу модели)</span></div>` +
+      `<table style="font-size:13px">${d.options.map(row).join('')}</table>` +
+      (d.saving_min >= 1 ? `<div>лучше выехать <b>${d.best.h ? `в ${hm(d.best.depart)}` : 'сейчас'}</b>: на ${d.saving_min} мин быстрее, чем сейчас</div>`
+                         : `<div>выезжать сейчас — не хуже, чем позже</div>`);
+  } catch (e) { box.textContent = 'не удалось посчитать время выезда'; }
+};
 function clearRoute() {
   pts = []; markers.forEach(m => m.remove()); markers = [];
+  $('depart-btn').hidden = true;
   map.getSource('routes').setData({ type: 'FeatureCollection', features: [] });
   $('route-info').textContent = '';
 }

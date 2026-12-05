@@ -106,7 +106,84 @@ A nightly check runs on a 10% sample of segments, comparing hourly forecasts wit
 Up to 6 days ahead it is 7–10% more accurate than "a week ago". From day 7 it is not, but only 3–5
 days of checks exist for those leads. "A week ago" is better at catching single jams.
 
-### 7. Where the model is still weak
+**Jams on future days.** A mean over past weeks smooths jams away: a segment red on 2 of 4 Tuesdays
+becomes orange. The 3-week forecast drew 0.3–0.8% of segments red in rush hours, against 2–3% in
+reality.
+- For every segment we now also compute **how often** it was red at that weekday and hour. Recent
+  weeks weigh more, and rare observations are shrunk towards the segment's usual level.
+- The segment is shown red when that share is ≥ 50%.
+- Backtest over 8 forecast days (7 M unit-hours, `long_red_backtest.py`):
+
+| Threshold on "was red in … of similar days" | Red in weekday peaks (reality 1.30%) | Red F1 in peaks | MAE cost |
+|---|---|---|---|
+| none (mean only) | 0.58% | 0.37 | — |
+| ≥ 40% | 2.06% | 0.44 | +1.9% |
+| **≥ 50%** | **1.37%** | **0.45** | **+0.6%** |
+| ≥ 60% | 0.97% | 0.42 | +0.2% |
+
+**Correction for the next 48 hours** (`long_ml.py`). A model learns how recent deviations from the
+profile carry over. Example: the street was worse than usual yesterday (works, a new signal), so it
+will probably stay worse tomorrow.
+- It is retrained nightly and checked on the last two forecast days.
+- It is used only if it beats the profile by ≥ 2%.
+- Only 1–2 days ahead could be validated so far, so only the first 48 hours are corrected.
+
+| Ahead | Typical week | **With correction** | Same as a week ago |
+|---|---|---|---|
+| 1 day | 0.213 | **0.190** (−10.5%) | 0.251 |
+| 2 days | 0.223 | **0.208** (−6.5%) | 0.256 |
+
+The first live nightly check (04.12, the last two forecast days, 0.46 M unit-hours) is more modest:
+MAE 0.240 → **0.230 (−4.4%)**, above the 2% bar, so the correction is on
+(`models_v2/long_ml_report.json`).
+
+### 7. 90% prediction intervals
+
+The forecast comes with an interval: "with 90% probability between 4.1 and 6.8".
+- **Method:** a quantile XGBoost predicts the 5% and 95% of the change. A split-conformal offset is
+  then calibrated on the validation tail so that ~90% of targets fall inside.
+- **Use:** the map popup shows the interval; a route gets a time range from the same intervals.
+
+| Horizon | Coverage on the test set (target 90%) | Mean width | Coverage where the score changed by ≥ 0.5 |
+|---|---|---|---|
+| 30 min | 94.5% | 1.35 | 74% |
+| 1 h | 94.0% | 1.43 | 76% |
+| 1.5 h | 94.8% | 1.47 | 79% |
+| 2 h | 94.4% | 1.49 | 79% |
+
+The intervals are slightly conservative overall. They are least reliable exactly where traffic
+changes sharply, as expected.
+
+### 8. Graph neural network (experiment, `gnn_v2.py`)
+
+A spatio-temporal GNN on the road graph, trained on a shared A100 with a 6 GB memory cap
+(25 minutes).
+- **Input:** the last 3 h of every segment, the typical value, the calendar and road attributes.
+- **Layers:** two graph layers over all neighbours, downstream and upstream segments.
+- **Output:** the change vs "as now" for all four horizons at once.
+- **Comparison:** scored on **the same 7.76 M test forecasts** as the production XGBoost, which was
+  trained only on data before this test period.
+
+| Horizon | **GNN** | XGBoost | Naive |
+|---|---|---|---|
+| 30 min | **0.286** | 0.292 | 0.344 |
+| 1 h | **0.300** | 0.308 | 0.404 |
+| 1.5 h | **0.305** | 0.313 | 0.435 |
+| 2 h | **0.311** | 0.317 | 0.458 |
+
+The GNN is 2–3% more accurate on every horizon, and better on congested targets too. The map still
+uses XGBoost: serving the GNN needs PyTorch in production and nightly training on the shared GPU.
+
+### 9. Ideas that did not help (A/B on the same split)
+
+| Change | MAE 30 min | MAE 2 h | Decision |
+|---|---|---|---|
+| baseline | 0.2920 | 0.3164 | — |
+| + direction-aware neighbours (downstream / upstream), their change, 2-hop ring | 0.2922 | 0.3164 | dropped: no gain |
+| + up to 1500 trees (was 600) | 0.2915 | 0.3163 | kept (cap only; early stopping decides) |
+| without weather | 0.2913 | 0.3165 | weather kept: no effect yet (15 days, little rain or snow) |
+
+### 10. Where the model is still weak
 
 - **When a segment really is congested** (score ≥ 5.5), the regressor underestimates it.
   - MAE on those cases is 2.31 at 30 min against 2.08 for naive, and 2.43 against 2.37 at 1 h.
@@ -114,9 +191,9 @@ days of checks exist for those leads. "A week ago" is better at catching single 
   - The jam lift and the classifier exist because of this.
 - **Red is still below reality**: 2.7–2.9% in rush hours against 3.6%. The lift is kept
   conservative.
-- **Weather** is recorded only since 02.12, and only one confident **road closure** fell into the
-  data so far. The model cannot learn their effect yet; the closure features switch on
-  automatically at ≥ 5 closures.
+- **Weather** history (Open-Meteo, backfilled from 17.11) has little rain and almost no snow yet,
+  and only one confident **road closure** fell into the data so far. The model cannot learn their
+  effect yet; the closure features switch on automatically at ≥ 5 closures.
 
 ### What made the difference (worth knowing for the defence)
 
@@ -171,7 +248,9 @@ every 30 min (collector)                                      daily / on demand
     because Yandex draws traffic to the right of the direction of travel.
   - Snapshots with < 80% of tiles fetched are excluded from training.
 - **Road graph:** OpenStreetMap, cut at intersections and into pieces ≤ 150 m.
-- **Weather:** OpenWeatherMap since 2026-12-02 (temperature, precipitation as model features).
+- **Weather:** Open-Meteo hourly data, backfilled from 17.11 and fetched live with the same method,
+  so training and forecasting see one definition of weather (OpenWeatherMap differed by 2.4 °C on the
+  same hour and is only the fallback).
 - **Road closures:** the city mobility office's public Telegram channel.
   - A rule-based parser extracts the street, the "from … to …" section (cut on the road graph with
     pgRouting), dates, daily time windows and the type (full / partial).
@@ -205,7 +284,7 @@ or weather.
 
 | Tab | What it shows |
 |---|---|
-| Map | live traffic or forecast by segment and direction; any date: past = what was, the next 2 h = the model's forecast, later = 3-week forecast; route A→B (shortest vs fastest with jams and closures); closures layer |
+| Map | live traffic or forecast by segment and direction, with a 90% interval in the popup. Any date: past = what was, the next 2 h = the model's forecast, later = the 3-week forecast (red where usually red). Route A→B: shortest vs fastest with jams and closures, travel-time range, **"Когда выехать?"** (leave now or in 30–120 min). Layers: closures and **unusual jams** (purple: far above the forecast and not an everyday jam) |
 | Forecast | a street's history, short-term and 3-week forecast, closures on it |
 | Check | forecast vs reality: by horizon, by street and hour, manual 2GIS checks |
 | Closures | parsed closures with confidence; confirm / reject |
@@ -249,8 +328,13 @@ scripts/v2/            V2 (current)
   features_v2.py         features from a dense unit × slot matrix (+ neighbours, closures)
   train_v2.py            training, baselines, serving guard, report.json
   predict_v2.py          live forecasts every 30 min
-  forecast_long.py       3-week hourly forecast + nightly forecast-vs-fact evaluation
-  closures.py            Telegram road-closure parser
+  forecast_long.py       3-week hourly forecast (red where usually red) + nightly forecast-vs-fact evaluation
+  long_ml.py             nightly correction of the next 48 h of the 3-week forecast (+ backtest)
+  long_red_backtest.py   backtest of the "red share" threshold for future days
+  closures.py            Telegram road-closure parser (rules; Claude via closures_llm.py when a key is set)
+  weather.py             Open-Meteo weather: backfill + live, OpenWeatherMap fallback
+  incidents.py           unusual jams: far above the forecast, not an everyday jam
+  gnn_v2.py              experiment: graph neural network vs XGBoost on the same test rows
   recommend_v2.py        SHAP-based street recommendations
   api.py, web/index.html FastAPI + MapLibre dashboard
   test_v2.py             offline / DB tests
@@ -265,9 +349,13 @@ train.py, app.py, scraper/   V1 (archived; git tag v1-tiles-z15)
 
 - **Yandex tiles.** The traffic source is the Yandex Maps traffic layer, used here for a study
   project. Production use would need a licensed data source.
-- **Closures.** Closures are parsed with rules. Many get low confidence and are only shown, not
-  used for routing, until a person confirms them.
-- **Weather.** Weather history starts on 2026-12-02, so the weather effect cannot be estimated yet.
+- **Closures.** With `ANTHROPIC_API_KEY` set, posts are read by Claude (`closures_llm.py`):
+  - the output is structured JSON, and detour streets are excluded;
+  - each post is sent once and the result is cached;
+  - without the key, the rule parser is used, and many of its closures get low confidence. Those are
+    only shown, not used for routing, until a person confirms them.
+- **Weather.** The history (from 17.11) has little rain and almost no snow, so its effect cannot be
+  estimated yet.
 - **Sharp jams.** Jams are still slightly under-represented: in rush hours about 2.7–2.9% red
   against 3.6% in reality. The lift is kept deliberately conservative, so that a busier day does
   not turn the map red by mistake.
