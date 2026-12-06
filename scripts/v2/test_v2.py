@@ -114,6 +114,13 @@ def test_serving_choice():
     day["horizons"]["20"] = {"regression": {**mp(0.380, 0.63, 0.385), **lf(0.399, 0.394)}, "classification": None}
     assert choose(day, 18) == (True, False)      # loses to "typical" but beats the 3-week forecast shown
     assert choose(day, 20) == (False, False)
+    # with jam F1 in the report: up to +3% MAE for clearly better jams, like the short-term lifts
+    jf = lambda mp_, lng, jm, jl: {"long_forecast": {"mae": lng, "mae_map_same_rows": mp_, "jam_f1": jl,
+                                                     "jam_f1_map_same_rows": jm, "n": 10_000}}
+    for h, args, ok in ((6, (0.397, 0.388, 0.50, 0.34), True), (8, (0.406, 0.388, 0.50, 0.34), False),
+                        (10, (0.380, 0.388, 0.35, 0.34), False)):
+        day["horizons"][str(h)] = {"regression": {**mp(0.36, 0.6, 0.38), **jf(*args)}, "classification": None}
+        assert choose(day, h) == (ok, False), h
     print("ok: model served only where it beats the naive forecast (beyond 2 h: what the map shows otherwise)")
 
 

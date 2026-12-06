@@ -38,6 +38,10 @@ from features_v2 import (FREE, SHORT_HORIZONS, SLOT_HIST_DAYS, TARGET_ABSOLUTE, 
 MODELS = ROOT / "models_v2"
 HISTORY_DAYS = 8          # week_ago and slot_hist_mean (SLOT_HIST_DAYS) need 7 days + horizon
 FORECAST_KEEP_DAYS = 28    # live forecasts kept for the nightly evaluation (forecast_long.py) and /api/compare
+# Beyond 2 h the same trade as the short-term jam lifts (train_v2 LIFT_MAX_MAE_LOSS + 1% for orange):
+# against the 3-week forecast, the map may cost at most +3% MAE if it finds jams clearly better.
+LONG_MAX_MAE_LOSS = 0.03
+LONG_MIN_JAM_F1_GAIN = 0.02
 DAY_KEEP_HOURS = 48        # rows of the 3-10 h horizons: a forecast made 10 h before 00:00 is still there
                            # when monitoring checks that day the next morning
 
@@ -48,14 +52,18 @@ def choose(report: dict | None, h: int) -> tuple[bool, bool]:
     data) the model cannot know the daily pattern and loses; serving it would make the map
     worse than doing nothing. After a retrain where it wins, it is served automatically.
     Beyond the short horizons the map would otherwise show the 3-week forecast, so the model (as
-    served, with the jam lifts) must beat it on the same test rows; without that comparison in the
-    report, it must beat "typical for this time" (time_profile)."""
+    served, with the jam lifts) is compared with it on the same test rows: at most +3% MAE and a
+    clearly higher jam F1 (the trade the short-term lifts are allowed), or a lower MAE when the
+    report has no jam F1. Without that comparison it must beat "typical for this time"."""
     r = ((report or {}).get("horizons") or {}).get(str(h)) or {}
     reg, cls = r.get("regression") or {}, r.get("classification") or {}
     use_reg = bool(reg) and reg["xgboost"]["mae"] < reg["naive_now"]["mae"]
     if use_reg and h > max(SHORT_HORIZONS):
         lf = reg.get("long_forecast")
-        if lf:
+        if lf and "jam_f1" in lf:
+            use_reg = (lf["mae_map_same_rows"] <= lf["mae"] * (1 + LONG_MAX_MAE_LOSS)
+                       and lf["jam_f1_map_same_rows"] >= lf["jam_f1"] + LONG_MIN_JAM_F1_GAIN)
+        elif lf:
             use_reg = lf["mae_map_same_rows"] < lf["mae"]
         else:
             prof = (reg.get("time_profile") or {}).get("mae")

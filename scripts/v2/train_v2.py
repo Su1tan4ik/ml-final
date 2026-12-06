@@ -568,9 +568,13 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
             lf = long_fc[test["unit"].values, test["t"].values + h]
             m = np.isfinite(lf)
             if m.sum() >= 1000:
+                jo = y[m] >= CONGESTED
                 res_h["regression"]["long_forecast"] = {
                     "mae": round(float(mean_absolute_error(y[m], lf[m])), 4),
-                    "mae_map_same_rows": round(float(mean_absolute_error(y[m], served_test[m])), 4), "n": int(m.sum())}
+                    "mae_map_same_rows": round(float(mean_absolute_error(y[m], served_test[m])), 4),
+                    "jam_f1": round(float(f1_score(jo, lf[m] >= CONGESTED, zero_division=0)), 4),
+                    "jam_f1_map_same_rows": round(float(f1_score(jo, served_test[m] >= CONGESTED, zero_division=0)), 4),
+                    "n": int(m.sum())}
 
         # 90% prediction interval (quantile model + conformal offset); served if test coverage is sane
         qm = fit_interval(fit, val, feats, pk_val, peak_hours, target)
@@ -596,8 +600,8 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
         c = res_h["classification"]
         print(f"h={h} ({30 * h} min): MAE xgb {r['xgboost']['mae']} vs naive {r['naive_now']['mae']} "
               f"vs profile {r['time_profile']['mae']}"
-              + (lambda lf: f" | map {lf['mae_map_same_rows']} vs 3-week forecast {lf['mae']} on {lf['n']:,} rows"
-                 if lf else "")(r.get("long_forecast"))
+              + (lambda lf: f" | map {lf['mae_map_same_rows']} vs 3-week forecast {lf['mae']} (jam F1 "
+                 f"{lf['jam_f1_map_same_rows']} vs {lf['jam_f1']}) on {lf['n']:,} rows" if lf else "")(r.get("long_forecast"))
               + f" | R2 {r['xgboost']['r2']} vs {r['naive_now']['r2']}"
               + (f" | F1 {c['xgboost']['f1']} vs naive {c['naive_now']['f1']} (thr {c['threshold']})" if c else "")
               + ("".join(f" | {k}: MAE {v['mae']}" for k, v in r["variants"].items()) if compare else "")
