@@ -95,8 +95,10 @@ def horizons():
 
 def _at_source(cur, at: datetime):
     """Scores for an arbitrary moment `at`: the observed slot if it is in the past; the latest
-    short-term model forecast if `at` is within its horizons (up to 2 h ahead); otherwise the
-    latest 3-week forecast (hourly). Returns (subquery, description) or raises 404."""
+    model forecast for that half-hour if `at` is within the model horizons (short-term up to 2 h,
+    "today" models 3-10 h ahead, in hourly steps from runs every 30 min, so a target may come from
+    the run 30 min earlier); otherwise the latest 3-week forecast (hourly). Returns (subquery,
+    description) or raises 404."""
     at = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
     cur.execute("SELECT max(ts) FROM traffic_obs")
     last = cur.fetchone()[0]
@@ -111,12 +113,14 @@ def _at_source(cur, at: datetime):
     if made is not None:
         slot = at.astimezone(timezone.utc).replace(second=0, microsecond=0)
         slot -= timedelta(minutes=slot.minute % 30)
-        cur.execute("SELECT 1 FROM forecast WHERE made_at = %s AND target_ts = %s LIMIT 1", (made, slot))
-        if cur.fetchone():               # within the short-term horizons: the model, not the 3-week profile
+        cur.execute("SELECT max(made_at) FROM forecast WHERE target_ts = %s AND made_at > %s - interval '1 hour'",
+                    (slot, made))
+        fmade = cur.fetchone()[0]
+        if fmade is not None:            # within the model horizons: the model, not the 3-week profile
             return (f"SELECT edge_id, dir, score, score_lo AS lo, score_hi AS hi FROM forecast "
-                    f"WHERE made_at = '{made.isoformat()}' AND target_ts = '{slot.isoformat()}'",
-                    {"kind": "short_forecast", "ts": slot.isoformat(), "made_at": made.isoformat(),
-                     "h": int((slot - made) // timedelta(minutes=30))})
+                    f"WHERE made_at = '{fmade.isoformat()}' AND target_ts = '{slot.isoformat()}'",
+                    {"kind": "short_forecast", "ts": slot.isoformat(), "made_at": fmade.isoformat(),
+                     "h": int((slot - fmade) // timedelta(minutes=30))})
     cur.execute("SELECT made_on, start_ts, hours FROM forecast_long_run ORDER BY made_on DESC LIMIT 1")
     run = cur.fetchone()
     if not run:
@@ -191,7 +195,7 @@ def _compare_map(cur, at: datetime, src: str) -> dict:
 
 
 @app.get("/api/traffic")
-def traffic(ts: datetime | None = None, h: int = Query(0, ge=0, le=12), at: datetime | None = None,
+def traffic(ts: datetime | None = None, h: int = Query(0, ge=0, le=24), at: datetime | None = None,
             src: str = Query("obs", pattern="^(obs|h1|h2|h3|h4|long)$")):
     with connect() as c, c.cursor() as cur:
         if at is not None and src != "obs":
@@ -314,7 +318,7 @@ def _route(cur, a, b, ts, mode, h=0, src=None, when=None):
 
 @app.get("/api/route")
 def route(a_lat: float, a_lon: float, b_lat: float, b_lon: float, ts: datetime | None = None,
-          h: int = Query(0, ge=0, le=12), at: datetime | None = None):
+          h: int = Query(0, ge=0, le=24), at: datetime | None = None):
     with connect() as c, c.cursor() as cur:
         cur.execute(NEAREST_SQL, (a_lon, a_lat)); a = cur.fetchone()[0]
         cur.execute(NEAREST_SQL, (b_lon, b_lat)); b = cur.fetchone()[0]
@@ -624,7 +628,7 @@ REASON_TEXT = {"now": "что происходит сейчас и послед�
 
 
 @app.get("/api/reason")
-def reason(edge_id: int, dir: int, h: int = Query(1, ge=1, le=12)):
+def reason(edge_id: int, dir: int, h: int = Query(1, ge=1, le=24)):
     """Why the latest forecast for this segment is what it is (predict_v2.reasons)."""
     with connect() as c:
         if c.execute("SELECT to_regclass('forecast_reason')").fetchone()[0] is None:
@@ -646,16 +650,19 @@ def reason(edge_id: int, dir: int, h: int = Query(1, ge=1, le=12)):
 
 @app.get("/api/live_quality")
 def live_quality(days: int = Query(30, ge=1, le=120)):
-    """Daily live quality of the short-term forecast on all segments (monitoring.py, nightly)."""
+    """Daily live quality of the model forecasts on all segments (monitoring.py, nightly); for the
+    3-10 h horizons also the typical week (3-week forecast) on the same rows."""
     with connect() as c:
         if c.execute("SELECT to_regclass('live_quality')").fetchone()[0] is None:
             return {"daily": [], "summary": []}
     f1 = lambda p: (f"round((2.0 * sum({p}_tp) / nullif(2 * sum({p}_tp) + sum({p}_fp) + sum({p}_fn), 0))::numeric, 3)")
     daily = _q("""SELECT day, h, n, round(mae::numeric, 3) AS mae, round(mae_naive::numeric, 3) AS mae_naive,
+                         round(mae_long::numeric, 3) AS mae_long,
                          round(cov_in::numeric / nullif(cov_n, 0), 3) AS coverage
                   FROM live_quality WHERE day >= current_date - %s ORDER BY day, h""", (days,))
     summary = _q(f"""SELECT h, sum(n) AS n, count(*) AS days,
                        round((sum(mae * n) / sum(n))::numeric, 3) AS mae, round((sum(mae_naive * n) / sum(n))::numeric, 3) AS mae_naive,
+                       round((sum(mae_long * long_n) / nullif(sum(long_n), 0))::numeric, 3) AS mae_long,
                        {f1("jam")} AS f1_jam, {f1("cls")} AS f1_jam_classifier, {f1("naive_jam")} AS f1_jam_naive,
                        {f1("red")} AS f1_red, {f1("naive_red")} AS f1_red_naive,
                        round(sum(cov_in)::numeric / nullif(sum(cov_n), 0), 3) AS coverage,

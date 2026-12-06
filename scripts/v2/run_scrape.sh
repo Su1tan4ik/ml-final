@@ -38,6 +38,10 @@ LOCK="$M/.train.lock"   # directory lock (mkdir is atomic; flock is missing on m
       (
         "$PY" train_v2.py --days 28; echo "train exit $?"
         [ -f "$M/meta.json" ] && { "$PY" recommend_v2.py; echo "recommend exit $?"; }
+        # "today" models: 3-10 h ahead from the current state (served only where they beat the typical week)
+        grep -q '"small_data": true' "$M/report.json" 2>/dev/null || {
+          "$PY" train_v2.py --days 28 --horizons 6 8 10 12 14 16 18 20 --out "$M/day" --max-train-rows 2000000
+          echo "train day exit $?"; }
         rmdir "$LOCK"
       ) >> "$LOG" 2>&1 < /dev/null &
     else
@@ -48,6 +52,8 @@ LOCK="$M/.train.lock"   # directory lock (mkdir is atomic; flock is missing on m
   [ -f "$M/meta.json" ] && { "$PY" predict_v2.py; echo "predict exit $?"; }
   # unusual jams: red far beyond the forecast made 30 min earlier, not an everyday rush hour
   "$PY" incidents.py | head -n 5; echo "incidents exit ${PIPESTATUS[0]}"
+  # 3-10 h ahead ("today" models), after the short-term forecast and incidents, which need only +30 min
+  [ -f "$M/day/meta.json" ] && { "$PY" predict_v2.py --models "$M/day"; echo "predict day exit $?"; }
 
   # 3-week hourly forecast + nightly evaluation of stored forecasts: once a day after 04:00 Almaty
   # (forecast_long.py --if-missing exits at once otherwise). Background + own lock, like training.

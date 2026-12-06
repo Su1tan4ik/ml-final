@@ -59,7 +59,7 @@ def synthetic_panel(n_units=400, days=10, seed=0) -> Panel:
 def test_no_leakage():
     p = synthetic_panel(n_units=60, days=9)
     rng = np.random.default_rng(1)
-    for h in (1, 2, 4):
+    for h in (1, 2, 4, 12, 20):                      # 20 = 10 h, the longest "today" horizon
         for t in (60, 200, 300):
             a = build_rows(p, h, [t], with_target=False, hist=_slot_hist(p.S, p.slots))
             S2 = p.S.copy()
@@ -67,7 +67,7 @@ def test_no_leakage():
             p2 = Panel(S2, p.units, p.slots, p.weather, p.adj)
             b = build_rows(p2, h, [t], with_target=False, hist=_slot_hist(S2, p.slots))
             pd.testing.assert_frame_equal(a[FEATURES], b[FEATURES])
-    print("ok: features use only data up to the origin slot (h=1,2,4)")
+    print("ok: features use only data up to the origin slot (h=1,2,4 and 6 h, 10 h)")
 
 
 def test_serving_matches_training():
@@ -75,18 +75,18 @@ def test_serving_matches_training():
     matrix; after extend() its features must equal those training saw for the same moment."""
     p = synthetic_panel(n_units=60, days=10)
     T = p.S.shape[1]
-    for h in (1, 2, 4):
+    for h in (1, 2, 4, 12, 20):
         t = T - 1 - h                                    # target still inside the full panel
         ref = build_rows(p, h, [t], with_target=False, hist=_slot_hist(p.S, p.slots))
         now = Panel(p.S[:, :t + 1], p.units, p.slots[:t + 1], p.weather.iloc[:t + 1], p.adj)
-        live = extend(now, 4)                            # what predict_v2 does
+        live = extend(now, 20 if h > 4 else 4)           # what predict_v2 does: max horizon of the model set
         got = build_rows(live, h, [t], with_target=False, hist=_slot_hist(live.S, live.slots))
         pd.testing.assert_frame_equal(ref[FEATURES].reset_index(drop=True), got[FEATURES].reset_index(drop=True))
         assert got["slot_hist_mean"].notna().mean() > 0.5
         # the window bounds slot history: at most 5 weekdays / 2 weekend days in 7 days
         assert got["slot_hist_n"].max() <= 5
     assert SLOT_HIST_DAYS == 7
-    print("ok: live-forecast features == training features (h=1,2,4)")
+    print("ok: live-forecast features == training features (h=1,2,4 and 6 h, 10 h)")
 
 
 def test_serving_choice():
@@ -100,7 +100,15 @@ def test_serving_choice():
     assert choose(rep, 2) == (True, True)
     assert choose(rep, 4) == (True, False)
     assert choose(None, 1) == (False, False) and choose(rep, 8) == (False, False)
-    print("ok: model served only where it beats the naive forecast")
+    # beyond 2 h the alternative on the map is the typical week: the model must beat it too
+    mp = lambda x, n, pr: {**m(x, n), "time_profile": {"mae": pr}}
+    day = {"horizons": {"12": {"regression": mp(0.40, 0.60, 0.38), "classification": None},
+                        "14": {"regression": mp(0.36, 0.60, 0.38), "classification": None},
+                        "16": {"regression": m(0.36, 0.60), "classification": None}}}
+    assert choose(day, 12) == (False, False)     # beats "as now" but not the typical week
+    assert choose(day, 14) == (True, False)
+    assert choose(day, 16) == (False, False)     # no typical-week baseline in the report: not served
+    print("ok: model served only where it beats the naive forecast (and the typical week beyond 2 h)")
 
 
 def test_training():

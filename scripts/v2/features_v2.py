@@ -311,6 +311,13 @@ def naive_forecast(df: pd.DataFrame) -> np.ndarray:
 TARGET_ABSOLUTE = "absolute"
 TARGET_RESIDUAL = "residual_naive"
 
+# Horizons in half-hour steps. Short-term models (models_v2/) cover 30 min .. 2 h; the "today"
+# models (models_v2/day/) forecast 3 .. 10 h ahead from the current state, so that this evening is a
+# forecast for today and not the typical-week mean. Even steps only: runs every 30 min alternate
+# :00 / :30 origins, so together they still reach every half-hour target.
+SHORT_HORIZONS = [1, 2, 3, 4]
+DAY_HORIZONS = [6, 8, 10, 12, 14, 16, 18, 20]
+
 
 def target_base(df: pd.DataFrame, target: str) -> np.ndarray:
     """What the model output is added to: naive forecast for residual models, 0 otherwise."""

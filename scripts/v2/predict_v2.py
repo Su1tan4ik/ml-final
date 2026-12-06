@@ -12,12 +12,18 @@ that change have neither and are read as absolute scores). Residual models add t
 the naive forecast.
 
     venv/bin/python scripts/v2/predict_v2.py            # origin = latest scraped slot
+    venv/bin/python scripts/v2/predict_v2.py --models models_v2/day   # the 3-10 h "today" models
+
+The "today" models write into the same `forecast` table (their own horizons only) and their rows
+are kept DAY_KEEP_HOURS: enough for the nightly check of the previous day, without tripling the table.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import time
+from pathlib import Path
 from datetime import timedelta
 
 import numpy as np
@@ -26,22 +32,29 @@ import xgboost as xgb
 
 from common import ROOT
 from db import connect
-from features_v2 import (FREE, SLOT_HIST_DAYS, TARGET_ABSOLUTE, _slot_hist, build_rows, extend, interval_bounds,
+from features_v2 import (FREE, SHORT_HORIZONS, SLOT_HIST_DAYS, TARGET_ABSOLUTE, _slot_hist, build_rows, extend, interval_bounds,
                          jam_lift, keep_red, lift_group, load_matrix, model_score, naive_forecast, orange_lift)
 
 MODELS = ROOT / "models_v2"
 HISTORY_DAYS = 8          # week_ago and slot_hist_mean (SLOT_HIST_DAYS) need 7 days + horizon
 FORECAST_KEEP_DAYS = 28    # live forecasts kept for the nightly evaluation (forecast_long.py) and /api/compare
+DAY_KEEP_HOURS = 48        # rows of the 3-10 h horizons: a forecast made 10 h before 00:00 is still there
+                           # when monitoring checks that day the next morning
 
 
 def choose(report: dict | None, h: int) -> tuple[bool, bool]:
     """(serve regressor, serve classifier) for horizon h: only where the model beat the naive
     "as now" forecast on the held-out test period of its last training. Early on (< ~1 day of
     data) the model cannot know the daily pattern and loses; serving it would make the map
-    worse than doing nothing. After a retrain where it wins, it is served automatically."""
+    worse than doing nothing. After a retrain where it wins, it is served automatically.
+    Beyond the short horizons the map would otherwise show the typical week, so the model must
+    also beat "typical for this time" (time_profile) there."""
     r = ((report or {}).get("horizons") or {}).get(str(h)) or {}
     reg, cls = r.get("regression") or {}, r.get("classification") or {}
     use_reg = bool(reg) and reg["xgboost"]["mae"] < reg["naive_now"]["mae"]
+    if use_reg and h > max(SHORT_HORIZONS):
+        prof = (reg.get("time_profile") or {}).get("mae")
+        use_reg = prof is not None and reg["xgboost"]["mae"] < prof
     use_cls = bool(cls) and cls["xgboost"]["f1"] > cls["naive_now"]["f1"]
     return use_reg, use_cls
 
@@ -125,22 +138,22 @@ def reasons(reg, X, features, target, score, cur):
     return pos, out
 
 
-def main():
+def main(models: Path = MODELS):
     t0 = time.time()
-    if not (MODELS / "meta.json").exists():
-        raise SystemExit("no models_v2/meta.json — train first (train_v2.py)")
-    meta = json.load(open(MODELS / "meta.json"))
+    if not (models / "meta.json").exists():
+        raise SystemExit(f"no {models}/meta.json — train first (train_v2.py)")
+    meta = json.load(open(models / "meta.json"))
     if not meta["horizons"]:
-        raise SystemExit("models_v2/meta.json has no trained horizons — keep collecting, retrain later")
+        raise SystemExit(f"{models}/meta.json has no trained horizons — keep collecting, retrain later")
     assert SLOT_HIST_DAYS + 1 <= HISTORY_DAYS, "HISTORY_DAYS too short for slot_hist_mean"
-    rep_f = MODELS / "report.json"
+    rep_f = models / "report.json"
     report = json.load(open(rep_f)) if rep_f.exists() else None
     cong = float(meta.get("congested_score", 5.5))
     target = meta.get("target", TARGET_ABSOLUTE)
     with connect() as conn:
         hi = conn.execute("SELECT max(ts) FROM traffic_obs").fetchone()[0]
         panel = load_matrix(conn, hi - timedelta(days=HISTORY_DAYS), hi)
-    act = pd.read_csv(MODELS / "active_units.csv")
+    act = pd.read_csv(models / "active_units.csv")
     act = act[act.active]
     mask = pd.MultiIndex.from_frame(panel.units[["edge_id", "dir"]]).isin(
         pd.MultiIndex.from_frame(act[["edge_id", "dir"]]))
@@ -156,20 +169,20 @@ def main():
         if not len(X):
             continue
         use_reg, use_cls = choose(report, h)
-        use_cls = use_cls and str(h) in meta.get("thresholds", {}) and (MODELS / f"xgb_cls_h{h}.json").exists()
+        use_cls = use_cls and str(h) in meta.get("thresholds", {}) and (models / f"xgb_cls_h{h}.json").exists()
         reg = cls = None
         if use_reg:
             reg = xgb.XGBRegressor()
-            reg.load_model(MODELS / f"xgb_reg_h{h}.json")
+            reg.load_model(models / f"xgb_reg_h{h}.json")
         if use_cls:
             cls = xgb.XGBClassifier()
-            cls.load_model(MODELS / f"xgb_cls_h{h}.json")
+            cls.load_model(models / f"xgb_cls_h{h}.json")
         score, p_cong, served[str(h)] = serve_scores(X, meta["features"], target, cong, reg, cls,
                                                      target_ts=hi + timedelta(minutes=30 * h))
         lo = hi_b = np.full(len(X), np.nan)
-        if (MODELS / f"xgb_q_h{h}.json").exists():      # 90% interval (train_v2.fit_interval)
+        if (models / f"xgb_q_h{h}.json").exists():      # 90% interval (train_v2.fit_interval)
             qm = xgb.XGBRegressor()
-            qm.load_model(MODELS / f"xgb_q_h{h}.json")
+            qm.load_model(models / f"xgb_q_h{h}.json")
             lo, hi_b = interval_bounds(qm, X, meta["features"], target_ts=hi + timedelta(minutes=30 * h))
             lo, hi_b = np.minimum(lo, score), np.maximum(hi_b, score)   # the served (maybe lifted) score is inside
             served[str(h)]["interval"] = "90%"
@@ -187,9 +200,17 @@ def main():
         print("nothing to forecast")
         return
     df = pd.concat(rows, ignore_index=True)
+    # replace only this run's targets: rows of the other model set for the same origin stay
+    mine = sorted({pd.Timestamp(x).to_pydatetime() for x in df["target_ts"]})
+    long_run = max(meta["horizons"]) > max(SHORT_HORIZONS)
     with connect() as conn, conn.cursor() as cur:
-        cur.execute("DELETE FROM forecast WHERE made_at = %s", (hi,))
+        cur.execute("DELETE FROM forecast WHERE made_at = %s AND target_ts = ANY(%s)", (hi, mine))
         cur.execute("DELETE FROM forecast WHERE made_at < %s", (hi - timedelta(days=FORECAST_KEEP_DAYS),))
+        if long_run:                             # narrow window on the made_at index; misses go at 28 days
+            old = hi - timedelta(hours=DAY_KEEP_HOURS)
+            cur.execute("DELETE FROM forecast WHERE made_at >= %s AND made_at < %s "
+                        "AND target_ts > made_at + %s", (old - timedelta(hours=2), old,
+                                                          timedelta(minutes=30 * max(SHORT_HORIZONS))))
         has_iv = cur.execute("SELECT count(*) FROM information_schema.columns WHERE table_name = 'forecast' "
                              "AND column_name = 'score_lo'").fetchone()[0] > 0   # migrate_004
         nan = lambda x: None if np.isnan(x) else float(x)
@@ -198,18 +219,17 @@ def main():
             for r in df.itertuples(index=False):
                 row = (r.made_at, r.target_ts, int(r.edge_id), int(r.dir), float(r.score), nan(r.p_congested))
                 cp.write_row(row + ((nan(r.score_lo), nan(r.score_hi)) if has_iv else ()))
-    if why:                                     # only the latest forecast's reasons are kept
+    if why:                                     # only the latest forecast's reasons (of these horizons) are kept
         with connect() as conn, conn.cursor() as cur:
             cur.execute(REASON_DDL)
-            cur.execute("DELETE FROM forecast_reason WHERE made_at <> %s", (hi,))
-            cur.execute("DELETE FROM forecast_reason WHERE made_at = %s", (hi,))
+            cur.execute("DELETE FROM forecast_reason WHERE h = ANY(%s)", ([int(h) for h in meta["horizons"]],))
             with cur.copy("COPY forecast_reason (made_at, h, edge_id, dir, reasons) FROM STDIN") as cp:
                 for r in why:
                     cp.write_row(r)
-    tmp = MODELS / "serving.json.tmp"           # atomic: the API may read it at any moment
+    tmp = models / "serving.json.tmp"           # atomic: the API may read it at any moment
     with open(tmp, "w") as f:
         json.dump({"made_at": hi.isoformat(), "horizons": served}, f, indent=2)
-    os.replace(tmp, MODELS / "serving.json")
+    os.replace(tmp, models / "serving.json")
     print(f"forecast from {hi:%Y-%m-%d %H:%M} UTC: {len(df):,} rows, horizons {meta['horizons']}, "
           f"served: " + ", ".join(f"h{h}={v['score']}" + (f"+lift:{v['jam_lift']['group']}" if v.get("jam_lift") else "")
                                   for h, v in served.items())
@@ -217,4 +237,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--models", type=Path, default=MODELS, help="model folder (models_v2/day = 3-10 h models)")
+    main(ap.parse_args().models)

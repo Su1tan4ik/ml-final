@@ -23,6 +23,7 @@ and writes their test metrics to report.json (regression -> "variants"); they ar
 
     venv/bin/python scripts/v2/train_v2.py                      # horizons 1,2,4
     venv/bin/python scripts/v2/train_v2.py --horizons 1 --days 14
+    venv/bin/python scripts/v2/train_v2.py --days 28 --horizons 6 8 10 12 14 16 18 20 --out models_v2/day
     venv/bin/python scripts/v2/train_v2.py --days 28 --compare    # new vs previous setup in report.json
 Outputs: models_v2/xgb_reg_h{h}.json, xgb_cls_h{h}.json, meta.json, report.json, active_units.csv
 """
@@ -34,6 +35,7 @@ import os
 import shutil
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -43,7 +45,7 @@ from sklearn.metrics import (f1_score, mean_absolute_error, mean_squared_error, 
 
 from common import ROOT
 from db import connect
-from features_v2 import (CLOSURE_FEATURES, FEATURES, FREE, GOOD_SLOT_SHARE, TARGET_ABSOLUTE, TARGET_RESIDUAL, _slot_hist,
+from features_v2 import (CLOSURE_FEATURES, FEATURES, FREE, GOOD_SLOT_SHARE, SHORT_HORIZONS, TARGET_ABSOLUTE, TARGET_RESIDUAL, _slot_hist,
                          build_rows, closures_in, color_level, interval_bounds, interval_group, jam_lift, keep_red, lift_group,
                          load_matrix,
                          orange_lift,
@@ -112,6 +114,8 @@ def main():
                     help="XGBoost regression objective (default: absolute error = optimises MAE)")
     ap.add_argument("--compare", action="store_true",
                     help="also train the previous setup on the same rows and report it (not saved)")
+    ap.add_argument("--out", type=Path, default=OUT,
+                    help="model folder (models_v2/day for the 3-10 h 'today' models, --horizons 6 8 ... 20)")
     a = ap.parse_args()
     with connect() as conn:
         lo, hi = conn.execute("SELECT min(ts), max(ts) FROM traffic_obs").fetchone()
@@ -120,7 +124,8 @@ def main():
         if a.days:
             lo = max(lo, hi - timedelta(days=a.days))
         panel = load_matrix(conn, lo, hi, min_ok_share=GOOD_SLOT_SHARE)   # partial scrapes = missing
-    run(panel, a.horizons, a.max_train_rows, OUT, target=a.target, objective=a.objective, compare=a.compare)
+    a.out.mkdir(parents=True, exist_ok=True)
+    run(panel, a.horizons, a.max_train_rows, a.out, target=a.target, objective=a.objective, compare=a.compare)
 
 
 def log_mlflow(report, report_path, feats, target, objective, max_train_rows):
@@ -132,7 +137,8 @@ def log_mlflow(report, report_path, feats, target, objective, max_train_rows):
         return
     try:
         mlflow.set_tracking_uri(os.getenv("MLFLOW_TRACKING_URI") or (ROOT / "data" / "v2" / "mlruns").as_uri())
-        mlflow.set_experiment("almaty-traffic-short-term")
+        long_h = any(int(h) > max(SHORT_HORIZONS) for h in report["horizons"])
+        mlflow.set_experiment("almaty-traffic-day" if long_h else "almaty-traffic-short-term")
         with mlflow.start_run(run_name=report["trained_at"]):
             d = report["data"]
             mlflow.log_params({"target": target, "objective": objective, "features": len(feats),
