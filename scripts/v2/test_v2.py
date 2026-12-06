@@ -18,6 +18,7 @@ Offline checks for the V2 model code (no DB, no network):
 """
 from __future__ import annotations
 
+import os
 import tempfile
 from pathlib import Path
 
@@ -27,6 +28,9 @@ import pandas as pd
 from features_v2 import (FEATURES, FREE, SLOT_HIST_DAYS, TARGET_ABSOLUTE, TARGET_RESIDUAL, Panel, _adjacency,
                          _slot_hist, build_rows, color_level, extend, jam_lift, model_score, naive_forecast)
 from train_v2 import run
+
+# trainings here must not land in the real experiment log (MLFLOW_TRACKING_URI of the container)
+os.environ["MLFLOW_TRACKING_URI"] = Path(tempfile.mkdtemp(prefix="mlruns_test_")).as_uri()
 
 
 def synthetic_panel(n_units=400, days=10, seed=0) -> Panel:
@@ -605,7 +609,6 @@ def test_db_end_to_end():
     Separate DB `traffic_test` in the same container: real graph + synthetic observations
     on 1 500 real edges -> train_v2 -> predict_v2 -> forecast rows. Never touches `traffic`.
     """
-    import os
     import subprocess
     import sys
     from datetime import timedelta
