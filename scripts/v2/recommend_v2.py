@@ -45,10 +45,10 @@ GROUPS = {
     "history": ["cur", "lag_1", "lag_2", "lag_3", "diff_1", "roll_mean_6", "roll_std_6", "roll_max_6",
                 "obs_6", "day_ago", "week_ago", "slot_hist_mean", "slot_hist_n"],
     "neighbours": ["nb_mean", "nb_max", "nb_mean_lag_1"],
-    "time": ["hour_sin", "hour_cos", "dow", "is_weekend", "minutes_ahead"],
+    "time": ["hour_sin", "hour_cos", "dow", "is_weekend", "minutes_ahead", "holiday", "school_break", "event"],
     "road": ["highway", "dir", "oneway", "lanes", "length_m"],
     "location": ["lat", "lon"],   # shown, but not used to pick the type (place is not a cause)
-    "weather": ["temp_c", "precip_1h"],
+    "weather": ["temp_c", "precip_1h", "snow_1h", "snow_6h", "snow_24h"],
     "closures": ["closed", "nb_closed"],   # announced road closures (only if the model uses them)
 }
 FEATURE_RU = {
@@ -59,9 +59,10 @@ FEATURE_RU = {
     "nb_mean": "соседние участки (среднее)", "nb_max": "соседние участки (макс.)",
     "nb_mean_lag_1": "соседи 30 мин назад", "hour_sin": "время суток", "hour_cos": "время суток",
     "dow": "день недели", "is_weekend": "выходной", "minutes_ahead": "горизонт прогноза",
+    "holiday": "праздник", "school_break": "школьные каникулы", "event": "событие в городе",
     "highway": "класс дороги", "dir": "направление", "oneway": "односторонняя", "lanes": "число полос",
     "length_m": "длина участка", "lat": "широта", "lon": "долгота", "temp_c": "температура",
-    "precip_1h": "осадки", "closed": "участок перекрыт", "nb_closed": "перекрыты соседние участки",
+    "precip_1h": "осадки", "snow_1h": "снег за час", "snow_6h": "снег за 6 ч", "snow_24h": "снег за сутки", "closed": "участок перекрыт", "nb_closed": "перекрыты соседние участки",
 }
 TYPES = {
     "traffic_light": ("🚦", "Координация светофоров на перекрёстках",

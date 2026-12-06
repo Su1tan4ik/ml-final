@@ -44,7 +44,9 @@ from sklearn.metrics import (f1_score, mean_absolute_error, mean_squared_error, 
 from common import ROOT
 from db import connect
 from features_v2 import (CLOSURE_FEATURES, FEATURES, FREE, GOOD_SLOT_SHARE, TARGET_ABSOLUTE, TARGET_RESIDUAL, _slot_hist,
-                         build_rows, closures_in, color_level, interval_bounds, jam_lift, lift_group, load_matrix,
+                         build_rows, closures_in, color_level, interval_bounds, interval_group, jam_lift, keep_red, lift_group,
+                         load_matrix,
+                         orange_lift,
                          model_score, naive_forecast,
                          target_base)
 
@@ -121,6 +123,46 @@ def main():
     run(panel, a.horizons, a.max_train_rows, OUT, target=a.target, objective=a.objective, compare=a.compare)
 
 
+def log_mlflow(report, report_path, feats, target, objective, max_train_rows):
+    """One MLflow run per training (params, per-horizon metrics, report.json). Tracking store:
+    MLFLOW_TRACKING_URI or file:data/v2/mlruns. Never fails the training."""
+    try:
+        import mlflow
+    except ImportError:
+        return
+    try:
+        mlflow.set_tracking_uri(os.getenv("MLFLOW_TRACKING_URI") or (ROOT / "data" / "v2" / "mlruns").as_uri())
+        mlflow.set_experiment("almaty-traffic-short-term")
+        with mlflow.start_run(run_name=report["trained_at"]):
+            d = report["data"]
+            mlflow.log_params({"target": target, "objective": objective, "features": len(feats),
+                               "n_estimators_cap": REG_PARAMS["n_estimators"], "max_depth": REG_PARAMS["max_depth"],
+                               "learning_rate": REG_PARAMS["learning_rate"], "max_train_rows": max_train_rows,
+                               "data_from": d["from"], "data_to": d["to"], "active_units": d["active_units"],
+                               "peak_hours": ",".join(map(str, report.get("peak_hours", []))),
+                               "closure_features": report["closure_features"]["used"]})
+            for h, r in report["horizons"].items():
+                g, c, j, iv = r["regression"], r.get("classification") or {}, r.get("jam_lift") or {}, r.get("interval") or {}
+                m = {"mae": g["xgboost"]["mae"], "mae_naive": g["naive_now"]["mae"], "r2": g["xgboost"]["r2"],
+                     "mae_profile": g["time_profile"]["mae"], "best_iteration": g["best_iteration"]}
+                if c:
+                    m.update(cls_f1=c["xgboost"]["f1"], cls_f1_naive=c["naive_now"]["f1"], cls_roc_auc=c["xgboost"].get("roc_auc"))
+                if j:
+                    m.update(map_jam_f1=j["test"]["final"]["jam_f1"], map_red_f1=j["test"]["final"]["red_f1"],
+                             map_mae=j["test"]["final"]["mae"])
+                if iv:
+                    m.update(interval_coverage=iv["test"]["all"]["coverage"], interval_width=iv["test"]["all"]["mean_width"])
+                    if iv["test"].get("jammed_now"):
+                        m["interval_coverage_jammed_now"] = iv["test"]["jammed_now"]["coverage"]
+                bc = r.get("bootstrap_95ci") or {}
+                if bc:
+                    m.update(gain_ci_low=bc["gain_vs_naive"][0], gain_ci_high=bc["gain_vs_naive"][1])
+                mlflow.log_metrics({f"h{h}_{k}": float(v) for k, v in m.items() if v is not None})
+            mlflow.log_artifact(str(report_path))
+    except Exception as e:  # noqa: BLE001
+        print(f"mlflow logging skipped: {type(e).__name__}: {e}")
+
+
 def publish(stage, out):
     """Move the freshly trained files from `stage` into `out` one by one with os.replace
     (atomic per file; meta.json last) and drop model files of horizons not trained this
@@ -139,18 +181,64 @@ def publish(stage, out):
 def map_metrics(y, score):
     """How the forecast looks on the map against what Yandex showed (same as /api/traffic summary)."""
     red_p, red_o = score >= RED, y >= RED
+    jam_p, jam_o = score >= CONGESTED, y >= CONGESTED
     return {"mae": round(float(mean_absolute_error(y, score)), 4),
             "same_color": round(float(np.mean(color_level(score) == color_level(y))), 4),
             "red_forecast": round(float(red_p.mean()), 4), "red_observed": round(float(red_o.mean()), 4),
-            "red_f1": round(float(f1_score(red_o, red_p, zero_division=0)), 4)}
+            "red_f1": round(float(f1_score(red_o, red_p, zero_division=0)), 4),
+            "jam_forecast": round(float(jam_p.mean()), 4), "jam_observed": round(float(jam_o.mean()), 4),
+            "jam_f1": round(float(f1_score(jam_o, jam_p, zero_division=0)), 4)}
+
+
+KEEP_RED_P = [0.6, 0.5, 0.4, 0.3, 0.2, 0.0]
+BOOTSTRAP_B = 1000
+
+
+def bootstrap_ci(t, y, pred, naive, served, b=BOOTSTRAP_B, seed=0):
+    """95% intervals by a block bootstrap over forecast moments (all segments of one snapshot move
+    together, so rows are not independent): MAE of the model and of naive, the relative gain, and
+    jam F1 of what the map shows vs naive. p = share of resamples where the model does not win."""
+    df = pd.DataFrame({"t": t, "em": np.abs(pred - y), "en": np.abs(naive - y),
+                       "tp": (served >= CONGESTED) & (y >= CONGESTED), "fp": (served >= CONGESTED) & (y < CONGESTED),
+                       "fn": (served < CONGESTED) & (y >= CONGESTED),
+                       "ntp": (naive >= CONGESTED) & (y >= CONGESTED), "nfp": (naive >= CONGESTED) & (y < CONGESTED),
+                       "nfn": (naive < CONGESTED) & (y >= CONGESTED)})
+    g = df.groupby("t").agg(n=("em", "size"), em=("em", "sum"), en=("en", "sum"), tp=("tp", "sum"), fp=("fp", "sum"),
+                            fn=("fn", "sum"), ntp=("ntp", "sum"), nfp=("nfp", "sum"), nfn=("nfn", "sum")).to_numpy(float)
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(g), size=(b, len(g)))
+    tot = g[idx].sum(1)                                   # [b, columns]
+    n, em, en, tp, fp, fn, ntp, nfp, nfn = tot.T
+    mae_m, mae_n = em / n, en / n
+    gain = 1 - mae_m / mae_n
+    f1m, f1n = 2 * tp / (2 * tp + fp + fn), 2 * ntp / (2 * ntp + nfp + nfn)
+    ci = lambda x: [round(float(np.percentile(x, 2.5)), 4), round(float(np.percentile(x, 97.5)), 4)]
+    return {"resamples": b, "blocks": int(len(g)), "mae_model": ci(mae_m), "mae_naive": ci(mae_n),
+            "gain_vs_naive": ci(gain), "p_no_gain": round(float(np.mean(gain <= 0)), 4),
+            "jam_f1_map": ci(f1m), "jam_f1_naive": ci(f1n), "p_jam_f1_no_gain": round(float(np.mean(f1m <= f1n)), 4)}
+
+
+def choose_keep_red(y_val, score_val, p_val, cur_val, plain_val):
+    """Classifier threshold for "red now stays red" with the best red F1 on validation, at most +2%
+    MAE vs the plain model and no more red than observed; None if no threshold helps."""
+    base = map_metrics(y_val, score_val)
+    best, best_f1 = None, base["red_f1"] + LIFT_MIN_RED_F1_GAIN
+    for kp in KEEP_RED_P:
+        m = map_metrics(y_val, keep_red(score_val, p_val, cur_val, kp))
+        if (m["red_f1"] > best_f1 and m["mae"] <= plain_val["mae"] * (1 + LIFT_MAX_MAE_LOSS)
+                and m["red_forecast"] <= m["red_observed"]):
+            best, best_f1 = kp, m["red_f1"]
+    return best
 
 
 def _lift_note(j):
     if not j:
         return ""
-    plain, lifted = j["test"]["plain"], j["test"]["lifted"]
+    plain, lifted = j["test"]["plain"], j["test"]["final"]
     g = " ".join(f"{k}={v['threshold']}->{v['level']}{'' if v['serve'] else '(off)'}" for k, v in j["groups"].items())
-    out = (f" | jam lift serve={j['serve']} [{g}]: colour {plain['same_color']} -> {lifted['same_color']}, "
+    out = (f" | map: red lift={j['serve']} [{g}] orange={j['orange']['serve']} keep_red={j['keep_red']['p'] if j['keep_red']['serve'] else 'off'}"
+           f": jam F1 {plain['jam_f1']} -> {lifted['jam_f1']} (jams {plain['jam_forecast']} -> {lifted['jam_forecast']}, "
+           f"observed {plain['jam_observed']}), colour {plain['same_color']} -> {lifted['same_color']}, "
            f"red {plain['red_forecast']} -> {lifted['red_forecast']} (observed {plain['red_observed']}), "
            f"red F1 {plain['red_f1']} -> {lifted['red_f1']}, MAE {plain['mae']} -> {lifted['mae']}")
     pk = j["test"].get("by_group", {}).get("peak")
@@ -229,7 +317,7 @@ QUANTILES = (0.05, 0.95)
 INTERVAL_COVERAGE = 0.90
 
 
-def fit_interval(fit, val, feats):
+def fit_interval(fit, val, feats, peak_val=None, peak_hours=()):
     """Quantile XGBoost for the 5% / 95% change vs naive + split-conformal offset from the
     validation tail (CQR): the interval [lo - qhat, hi + qhat] covers ~90% of validation targets
     by construction; the test coverage is reported honestly."""
@@ -241,10 +329,16 @@ def fit_interval(fit, val, feats):
     q = np.asarray(qm.predict(val[feats])).reshape(len(val), -1)
     y = val["y"].values
     err = np.maximum(base + q[:, 0] - y, y - base - q[:, -1])     # > 0 = target outside the raw band
-    n = len(err)
-    qhat = float(np.quantile(err, min(1.0, np.ceil((n + 1) * INTERVAL_COVERAGE) / n)))
-    qm.get_booster().set_attr(conformal_qhat=str(max(qhat, 0.0)), target=TARGET_RESIDUAL,
-                              quantiles=json.dumps(list(QUANTILES)))
+    conf_q = lambda e: float(max(0.0, np.quantile(e, min(1.0, np.ceil((len(e) + 1) * INTERVAL_COVERAGE) / len(e)))))
+    qhat = conf_q(err)
+    # Mondrian conformal: one offset per group known at forecast time (level now x peak), so that
+    # segments jammed now get ~90% coverage too (one global offset gave them 74-84% live)
+    g = interval_group(val, peak_val if peak_val is not None else False)
+    groups = {k: conf_q(err[g == k]) for k in np.unique(g) if (g == k).sum() >= 500}
+    qm.get_booster().set_attr(conformal_qhat=str(qhat), target=TARGET_RESIDUAL,
+                              quantiles=json.dumps(list(QUANTILES)),
+                              conformal_qhat_groups=json.dumps(groups),
+                              conformal_peak_hours=json.dumps([int(x) for x in peak_hours]))
     return qm
 
 
@@ -321,6 +415,12 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
         cut = validation_cut(train, panel, h, peak_hours)
         fit, val = train.iloc[:cut], train.iloc[cut:]
 
+        def is_peak(df):
+            tts = panel.slots[0] + pd.to_timedelta((df["t"].values.astype(np.int64) + h) * 30, unit="min")
+            loc = tts + pd.Timedelta(hours=5)
+            return np.asarray(loc.day_of_week < 5) & np.isin(np.asarray(loc.hour), peak_hours)
+        pk_val, pk_test = is_peak(val), is_peak(test)
+
         reg = fit_regressor(fit, val, target, objective, feats)
         pred = model_score(reg, test, feats, target)
         pred_val = model_score(reg, val, feats, target)
@@ -347,6 +447,7 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
                     variants[f"{tg}/{ob}"] = reg_metrics(y, model_score(alt, test, feats, tg))
             res_h["regression"]["variants"] = variants
 
+        served_test = pred                        # what the map shows (the chain below may replace it)
         if ycls_fit.sum() >= 20 and ycls_val.sum() >= 5:
             cls = xgb.XGBClassifier(**CLS_PARAMS)
             cls.fit(fit[feats], ycls_fit, eval_set=[(val[feats], ycls_val)], verbose=False)
@@ -357,18 +458,16 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
             res_h["classification"] = {"threshold": round(thr, 3),
                                        "xgboost": cls_metrics(cong.astype(int), pt >= thr, pt),
                                        "naive_now": cls_metrics(cong.astype(int), naive >= CONGESTED)}
-            # jam lift, separately for peak hours and the rest (a peak needs more red than the daily
-            # average): each group's (threshold, level) is chosen on validation and kept only if it is
-            # acceptable on TEST within the group; the whole lift is served only if overall it costs
-            # little and still beats the naive forecast on MAE
-            def is_peak(df):
-                tts = panel.slots[0] + pd.to_timedelta((df["t"].values.astype(np.int64) + h) * 30, unit="min")
-                loc = tts + pd.Timedelta(hours=5)
-                return np.asarray(loc.day_of_week < 5) & np.isin(np.asarray(loc.hour), peak_hours)
-            pk_val, pk_test = is_peak(val), is_peak(test)
+            # How the score is shown on the map — a chain of three steps on top of the median
+            # regressor (which is cautious with jams). Each step is kept only if it improves its own
+            # metric on the TEST rows at a bounded MAE cost (all chosen on validation):
+            #   1. red lift: classifier sure -> red; separate settings for peak hours and the rest
+            #   2. orange lift: classifier says "jam" (p >= its F1 threshold) -> at least orange
+            #   3. keep red: red now and classifier at least `keep_red_p` sure -> stays red
             yv = val["y"].values
-            plain = map_metrics(y, pred)
-            lifted_score, groups, by_group = pred.copy(), {}, {}
+            plain, plain_v = map_metrics(y, pred), map_metrics(yv, pred_val)
+            naive_mae = res_h["regression"]["naive_now"]["mae"]
+            lifted_score, lifted_val, groups, by_group = pred.copy(), pred_val.copy(), {}, {}
             for g, mv, mt in (("peak", pk_val, pk_test), ("offpeak", ~pk_val, ~pk_test)):
                 info = {"threshold": None, "level": None, "serve": False}
                 lift = choose_jam_lift(yv[mv], pred_val[mv], pv[mv]) if mv.sum() >= 1000 and mt.sum() >= 1000 else None
@@ -379,35 +478,58 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
                     by_group[g] = {"plain": g_plain, "lifted": g_lift, "rows": int(mt.sum())}
                     if info["serve"]:
                         lifted_score[mt] = jam_lift(pred[mt], pt[mt], t, level)
+                        lifted_val[mv] = jam_lift(pred_val[mv], pv[mv], t, level)
                 groups[g] = info
             lifted = map_metrics(y, lifted_score)
-            serve = (any(v["serve"] for v in groups.values())
-                     and lifted["mae"] < res_h["regression"]["naive_now"]["mae"]
+            serve = (any(v["serve"] for v in groups.values()) and lifted["mae"] < naive_mae
                      and lifted["mae"] <= plain["mae"] * (1 + LIFT_MAX_MAE_LOSS)
                      and lifted["same_color"] >= plain["same_color"] - LIFT_MAX_COLOR_LOSS)
             if not serve:
-                lifted = plain
+                lifted, lifted_score, lifted_val = plain, pred.copy(), pred_val.copy()
+            # 2. orange lift by the classifier's own threshold
+            o_test, o_val = orange_lift(lifted_score, pt, thr), orange_lift(lifted_val, pv, thr)
+            orange = map_metrics(y, o_test)
+            orange_ok = (orange["jam_f1"] >= lifted["jam_f1"] + LIFT_MIN_RED_F1_GAIN and orange["mae"] < naive_mae
+                         and orange["mae"] <= plain["mae"] * (1 + LIFT_MAX_MAE_LOSS + 0.01))
+            if not orange_ok:
+                o_test, o_val, orange = lifted_score, lifted_val, lifted
+            # 3. keep red: threshold on the classifier chosen on validation
+            kp = choose_keep_red(yv, o_val, pv, val["cur"].values, plain_v)
+            kr = map_metrics(y, keep_red(o_test, pt, test["cur"].values, kp)) if kp is not None else orange
+            keep_ok = (kp is not None and kr["red_f1"] >= orange["red_f1"] + LIFT_MIN_RED_F1_GAIN
+                       and kr["mae"] < naive_mae and kr["mae"] <= plain["mae"] * (1 + LIFT_MAX_MAE_LOSS + 0.01))
+            served_m = kr if keep_ok else orange
+            served_test = keep_red(o_test, pt, test["cur"].values, kp) if keep_ok else o_test
             res_h["jam_lift"] = {"peak_hours": peak_hours, "groups": groups, "serve": bool(serve),
-                                 "test": {"plain": plain, "lifted": lifted, "naive_now": map_metrics(y, naive),
-                                          "by_group": by_group}}
-            if serve:            # travels with the classifier file (same race-free idea as the target)
+                                 "orange": {"threshold": thr, "serve": bool(orange_ok)},
+                                 "keep_red": {"p": kp, "serve": bool(keep_ok)},
+                                 "test": {"plain": plain, "lifted": lifted, "orange": orange, "keep_red": kr,
+                                          "final": served_m, "naive_now": map_metrics(y, naive), "by_group": by_group}}
+            if serve or orange_ok or keep_ok:   # travels with the classifier file (race-free, like the target)
                 cls.get_booster().set_attr(jam_lift=json.dumps({
                     "peak_hours": peak_hours,
-                    **{g: ({"threshold": v["threshold"], "level": v["level"]} if v["serve"] else None)
-                       for g, v in groups.items()}}))
+                    **{g: ({"threshold": v["threshold"], "level": v["level"]} if serve and v["serve"] else None)
+                       for g, v in groups.items()},
+                    "orange_threshold": thr if orange_ok else None,
+                    "keep_red_p": kp if keep_ok else None}))
             cls.save_model(out / f"xgb_cls_h{h}.json")
         else:
             res_h["classification"] = None
             print(f"h={h}: too few congested examples for a classifier")
 
+        res_h["bootstrap_95ci"] = bootstrap_ci(test["t"].values, y, pred, naive, served_test)
+
         # 90% prediction interval (quantile model + conformal offset); served if test coverage is sane
-        qm = fit_interval(fit, val, feats)
-        lo, hi = interval_bounds(qm, test, feats)
+        qm = fit_interval(fit, val, feats, pk_val, peak_hours)
+        lo, hi = interval_bounds(qm, test, feats, peak=pk_test)
         res_h["interval"] = {"target_coverage": INTERVAL_COVERAGE, "quantiles": list(QUANTILES),
                              "conformal_qhat": round(float(qm.get_booster().attr("conformal_qhat")), 4),
                              "test": {"all": interval_metrics(y, lo, hi),
                                       "congested_targets": interval_metrics(y, lo, hi, cong),
-                                      "changed_targets": interval_metrics(y, lo, hi, np.abs(y - naive) >= 0.5)}}
+                                      "changed_targets": interval_metrics(y, lo, hi, np.abs(y - naive) >= 0.5),
+                                      "jammed_now": interval_metrics(y, lo, hi, naive >= 5.5),
+                                      "peak": interval_metrics(y, lo, hi, pk_test)},
+                             "groups_qhat": json.loads(qm.get_booster().attr("conformal_qhat_groups"))}
         cov = res_h["interval"]["test"]["all"]["coverage"]
         res_h["interval"]["serve"] = bool(0.85 <= cov <= 0.97)
         if res_h["interval"]["serve"]:
@@ -424,6 +546,7 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
               + (f" | F1 {c['xgboost']['f1']} vs naive {c['naive_now']['f1']} (thr {c['threshold']})" if c else "")
               + ("".join(f" | {k}: MAE {v['mae']}" for k, v in r["variants"].items()) if compare else "")
               + _lift_note(res_h.get("jam_lift"))
+              + (lambda bc: f" | 95% CI gain vs naive {bc['gain_vs_naive']} (p={bc['p_no_gain']})")(res_h["bootstrap_95ci"])
               + (lambda iv: f" | 90% interval: coverage {iv['test']['all']['coverage']}, mean width "
                  f"{iv['test']['all']['mean_width']} (changed targets: {(iv['test']['changed_targets'] or {}).get('coverage')})"
                  f" serve={iv['serve']}")(res_h["interval"])
@@ -437,6 +560,7 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
                "horizons": [int(h) for h in report["horizons"]]},
               open(out / "meta.json", "w"), indent=2)
     json.dump(report, open(out / "report.json", "w"), indent=2, ensure_ascii=False)
+    log_mlflow(report, out / "report.json", feats, target, objective, max_train_rows)
     publish(out, final)
     print(f"saved to {final} in {time.time() - t0:.0f}s")
     return report

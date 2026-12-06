@@ -26,6 +26,7 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
+from sklearn.metrics import f1_score
 
 from common import ROOT
 from db import connect
@@ -75,6 +76,9 @@ def main():
     ap.add_argument("--gpu-gb", type=float, default=6.0, help="cap on GPU memory (the GPU is shared)")
     ap.add_argument("--cpu", action="store_true")
     ap.add_argument("--load", action="store_true", help="skip training, evaluate the saved data/v2/gnn/stgnn.pt")
+    ap.add_argument("--with-xgb", action="store_true",
+                    help="train XGBoost on the SAME panel and split (train_v2.run) and score GNN, XGBoost and their "
+                         "average on identical test rows (the production models may have seen the test period)")
     a = ap.parse_args()
     t0 = time.time()
     dev = torch.device("cuda" if torch.cuda.is_available() and not a.cpu else "cpu")
@@ -190,26 +194,41 @@ def main():
             for k, h in enumerate(HORIZONS):
                 if split <= t + h < T:
                     preds[h].append(pd.DataFrame({"unit": np.arange(N), "t": t, "gnn": pred[:, k]}))
+    import tempfile
     import xgboost as xgb
-    meta = json.load(open(ROOT / "models_v2" / "meta.json"))
+    models_dir = ROOT / "models_v2"
+    tmp = None
+    if a.with_xgb:                                   # same panel, same split: no leakage, fair comparison
+        import train_v2
+        tmp = tempfile.TemporaryDirectory()
+        train_v2.run(p, HORIZONS, out=Path(tmp.name))
+        models_dir = Path(tmp.name)
+    meta = json.load(open(models_dir / "meta.json"))
     for h in HORIZONS:
         g = pd.concat(preds[h], ignore_index=True)
         te_o = np.arange(max(WIN, split - h), T - h)
         rows = build_rows(p, h, te_o, hist=(hm, _slot_hist(S, p.slots)[1]), unit_mask=active)
         rows = rows.merge(g, on=["unit", "t"], how="inner")
         y = rows["y"].values
+        cong = y >= 5.5
         r = {"rows": int(len(rows)), "naive": float(np.mean(np.abs(naive_forecast(rows) - y))),
              "gnn": float(np.mean(np.abs(rows["gnn"].values - y)))}
-        f = ROOT / "models_v2" / f"xgb_reg_h{h}.json"
+        f = models_dir / f"xgb_reg_h{h}.json"
         if f.exists():
             reg = xgb.XGBRegressor()
             reg.load_model(f)
             target = reg.get_booster().attr("target") or meta.get("target", "absolute")
-            r["xgboost_production"] = float(np.mean(np.abs(model_score(reg, rows, meta["features"], target) - y)))
-        cong = y >= 5.5
+            px = model_score(reg, rows, meta["features"], target)
+            key = "xgboost_same_split" if a.with_xgb else "xgboost_production"
+            r[key] = float(np.mean(np.abs(px - y)))
+            ens = (px + rows["gnn"].values) / 2
+            r["ensemble_mean"] = float(np.mean(np.abs(ens - y)))
+            for name, sc in (("gnn", rows["gnn"].values), ("xgboost", px), ("ensemble", ens)):
+                r[f"jam_f1_{name}"] = float(f1_score(cong, sc >= 5.5))
         r["on_congested"] = {"gnn": float(np.mean(np.abs(rows["gnn"].values[cong] - y[cong]))),
                              "naive": float(np.mean(np.abs(naive_forecast(rows)[cong] - y[cong])))}
         res[str(h)] = {k: (round(v, 4) if isinstance(v, float) else v) for k, v in r.items()}
+        res[str(h)]["jam_f1_naive"] = round(float(f1_score(cong, naive_forecast(rows) >= 5.5)), 4)
         print(f"TEST h={h}: {res[str(h)]}", flush=True)
     json.dump({"device": str(dev), "units": int(N), "active": int(active.sum()), "slots": int(T),
                "test_from": str(p.slots[split]), "best_val_mae": round(float(best), 4),

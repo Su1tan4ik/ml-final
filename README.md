@@ -20,67 +20,92 @@ model retraining and the web dashboard.
 
 ## Results
 
-All numbers are from the running system: the model trained on 2026-12-02 16:24 UTC on all data
-collected so far (17.11 – 02.12, 737 half-hour snapshots, 103 401 segment × direction units, of
-which 59 400 are "active", not free 99% of the time). The test set is the **last 20% of the period**
-(29.11 19:00 – 02.12 21:00 Almaty, 7.76 million forecasts). The model never saw it. Scores are
-congestion points: 1.5 = free … 9.5 = standstill.
+All numbers are from the running system: the model trained on 2026-12-06 02:58 UTC on all data
+collected so far (17.11 – 06.12, 902 half-hour snapshots, 103 807 segment × direction units, of
+which 58 764 are "active", not free 99% of the time). The test set is the **last part of the period**
+(02.12 13:00 – 06.12 07:30 Almaty, 9.34 million forecasts per horizon, including the first snowy
+days). The model never saw it. Scores are congestion points: 1.5 = free … 9.5 = standstill.
+Every training run is logged to MLflow (section 11).
 
 ### 1. Short-term forecast, test set
 
-| Horizon | MAE model | MAE naive "as now" | MAE "typical for this time" | Gain vs naive | R² model / naive | RMSE model / naive |
+| Horizon | MAE model | MAE naive "as now" | MAE "typical for this time" | Gain vs naive (95% CI) | R² model / naive | RMSE model / naive |
 |---|---|---|---|---|---|---|
-| 30 min | **0.292** | 0.344 | 0.381 | −15% | 0.544 / 0.326 | 0.747 / 0.908 |
-| 1 h | **0.308** | 0.403 | 0.382 | −23% | 0.524 / 0.196 | 0.763 / 0.991 |
-| 1.5 h | **0.314** | 0.432 | 0.382 | −27% | 0.518 / 0.113 | 0.768 / 1.041 |
-| 2 h | **0.317** | 0.453 | 0.382 | −30% | 0.511 / 0.052 | 0.773 / 1.076 |
+| 30 min | **0.324** | 0.367 | 0.397 | −11.8% (10.9 … 12.6%) | 0.540 / 0.352 | 0.786 / 0.933 |
+| 1 h | **0.348** | 0.430 | 0.398 | −19.2% (18.0 … 20.4%) | 0.513 / 0.229 | 0.809 / 1.017 |
+| 1.5 h | **0.358** | 0.461 | 0.398 | −22.2% (20.7 … 24.0%) | 0.500 / 0.153 | 0.819 / 1.066 |
+| 2 h | **0.375** | 0.486 | 0.398 | −23.0% (20.9 … 25.2%) | 0.477 / 0.088 | 0.838 / 1.106 |
 
-The model beats both baselines on every horizon. It is shown on the map only where it beats the
-naive forecast; it does on all four.
+- The model beats both baselines on every horizon. It is shown on the map only where it beats the
+  naive forecast; it does on all four.
+- **95% CI:** block bootstrap with 1 000 resamples over the 182 forecast moments of the test period.
+  Moments are resampled, not rows, because all segments at one moment share the weather and the rush
+  hour. The model lost to naive in none of the resamples.
+- Errors are higher than in the previous training (0.292 at 30 min) for the naive forecast too
+  (0.344 → 0.367). This test period is harder: it holds the first snowy days and has more jams
+  (2.96% of cases against 2.6%).
 
-### 2. Jam classifier: will the segment be congested (score ≥ 5.5, 2.6% of cases)?
+### 2. Jam classifier: will the segment be congested (score ≥ 5.5, 2.96% of cases)?
 
 | Horizon | F1 | Precision | Recall | ROC-AUC | F1 naive |
 |---|---|---|---|---|---|
-| 30 min | **0.560** | 0.514 | 0.613 | 0.967 | 0.483 |
-| 1 h | **0.531** | 0.474 | 0.604 | 0.961 | 0.419 |
-| 1.5 h | **0.517** | 0.448 | 0.612 | 0.959 | 0.366 |
-| 2 h | **0.513** | 0.446 | 0.603 | 0.958 | 0.333 |
+| 30 min | **0.553** | 0.617 | 0.501 | 0.967 | 0.505 |
+| 1 h | **0.537** | 0.576 | 0.503 | 0.961 | 0.446 |
+| 1.5 h | **0.526** | 0.579 | 0.482 | 0.958 | 0.399 |
+| 2 h | **0.529** | 0.526 | 0.532 | 0.956 | 0.364 |
 
-The probability threshold is tuned for F1 on the validation tail (0.225–0.275), never on the test set.
+The probability threshold is tuned for F1 on the validation tail (0.275–0.325), never on the test set.
 
-### 3. Red (jam) segments on the map (score ≥ 6.5)
+### 3. Jams on the map (orange ≥ 5.5, red ≥ 6.5)
 
-A median model is cautious with rare, sharp jams. Where the jam classifier is confident, the map
-score is lifted to red (`jam_lift`).
-- The setting is chosen separately for **rush hours** and the rest of the time. Rush hours are
-  weekday hours with ≥ 1.5× the usual share of red, found from the data: 8–9 and 16–19 Almaty.
-- Each setting is picked on validation and switched on only if the test confirms it.
-- The validation tail is stretched back to hold two weekdays' rush hours: a weekend tail has none
-  to tune on.
+A median model is cautious with rare, sharp jams. On its own it drew 0.8% of segments as jammed
+against 3.0% in reality. Three serving steps fix that. Each one is chosen on validation and kept only
+if the test confirms it: a higher F1, MAE at most +2–3%, and still below naive.
+1. **Red lift.** Where the classifier is very sure (p ≥ 0.7 in rush hours, ≥ 0.5 otherwise), the
+   score is lifted to red. Rush hours are weekday hours with ≥ 1.5× the usual share of red, found
+   from the data: 8–9 and 16–19 Almaty. The validation tail is stretched back to hold two weekdays'
+   rush hours.
+2. **Orange lift.** Where p reaches the classifier's own F1 threshold, the score is lifted to at
+   least orange (5.5). This puts the classifier's jam signal on the map.
+3. **Keep red.** A segment that is red now stays red if p ≥ a tuned value. The test confirmed it
+   only for 1.5 h (p ≥ 0.4).
 
-| Horizon | Red F1: without lift → with lift | Red F1 naive | Colour matches Yandex, model / naive | Red in rush hours: forecast → with lift (reality 3.6%) | MAE cost |
-|---|---|---|---|---|---|
-| 30 min | 0.300 → **0.386** | 0.375 | **87.0%** / 85.0% | 1.2% → 2.9% | +0.8% |
-| 1 h | 0.261 → **0.376** | 0.333 | **86.5%** / 82.6% | 1.0% → 2.8% | +0.7% |
-| 1.5 h | 0.238 → **0.368** | 0.290 | **86.3%** / 81.5% | 0.9% → 2.7% | +0.8% |
-| 2 h | 0.247 → **0.382** | 0.267 | **86.2%** / 80.8% | 0.9% → 2.7% | +1.1% |
+| Horizon | Jam F1: model alone → map | Jam F1 naive | Jams: alone → map (reality 2.96%) | Red F1: alone → map | Red F1 naive | Red: alone → map (reality 1.89%) | MAE cost |
+|---|---|---|---|---|---|---|---|
+| 30 min | 0.308 → **0.553** | 0.505 | 0.77% → 2.41% | 0.176 → 0.312 | **0.391** | 0.28% → 0.95% | +0.3% |
+| 1 h | 0.325 → **0.537** | 0.446 | 0.84% → 2.59% | 0.196 → 0.295 | **0.349** | 0.32% → 0.87% | +0.7% |
+| 1.5 h | 0.325 → **0.526** | 0.399 | 0.85% → 2.47% | 0.204 → **0.364** | 0.314 | 0.34% → 1.29% | +0.8% |
+| 2 h | 0.305 → **0.529** | 0.364 | 0.79% → 3.00% | 0.181 → **0.316** | 0.285 | 0.30% → 1.03% | +1.3% |
 
-### 4. Live check: what the map showed against what Yandex showed later
+- **Jams (≥ 5.5): the map beats naive on every horizon.** The 95% CI of the map's jam F1 at 30 min
+  is 0.536 … 0.568 against 0.490 … 0.519 for naive, so the intervals do not overlap.
+- **Colour matches Yandex:** 85.7 / 84.9 / 84.8 / 83.9% on the map against 83.9 / 81.2 / 80.1 /
+  79.2% for naive.
+- **Red (≥ 6.5)** beats naive from 1.5 h on. At 30 min and 1 h "as now" is still better: a segment
+  red now is usually still red half an hour later.
+- **Rush hours:** red goes from 0.8–1.1% to 2.2–2.5%, against 4.5% in reality.
 
-Every forecast is stored and compared with the snapshot taken at its target time. On the same
-segments, the naive forecast is the snapshot at the moment the forecast was made.
-- Period: 42 forecast runs, 01.12 20:30 – 02.12 17:00 UTC, about 2 million checks per horizon.
-- The 1.5 h horizon started at 17:00 UTC, so it has no checks yet.
+### 4. Live check: daily monitoring
 
-| Horizon | MAE model | MAE naive | Gain | Colour matches, model / naive |
+Every stored forecast is compared with the snapshot taken at its target time.
+- **Storage:** one row per day and horizon in `live_quality` (`monitoring.py`, runs nightly, about
+  2.4 M checks per horizon and day). The naive forecast is the snapshot at the moment the forecast
+  was made.
+- **Display:** a chart in the "Check" tab.
+- **Alert:** Telegram, if the model loses to naive on MAE or the 90% interval covers < 80%.
+- **Period:** the days below are before the orange lift went live (06.12).
+
+| Day | MAE 30 min, model / naive | MAE 2 h, model / naive | Jam F1 30 min: map / classifier / naive | 90% interval coverage, 30 min / 2 h |
 |---|---|---|---|---|
-| 30 min | **0.343** | 0.398 | −14% | **85.0%** / 83.0% |
-| 1 h | **0.369** | 0.479 | −23% | **84.0%** / 79.8% |
-| 2 h | **0.395** | 0.564 | −30% | **83.1%** / 76.8% |
+| Wed 02.12 | **0.319** / 0.371 | **0.353** / 0.509 | 0.443 / **0.568** / 0.512 | — |
+| Thu 03.12 | **0.329** / 0.374 | **0.378** / 0.507 | 0.456 / **0.565** / 0.503 | 94.5% / 93.2% |
+| Fri 04.12 (snow) | **0.356** / 0.398 | **0.419** / 0.545 | 0.453 / **0.578** / 0.518 | 94.1% / 93.0% |
+| Sat 05.12 | **0.286** / 0.314 | **0.349** / 0.404 | 0.358 / **0.508** / 0.473 | 94.9% / 93.7% |
 
-Morning rush (08:00–10:00 Almaty), MAE of the map before the change (01.12) and after it (02.12):
-0.48 → **0.38** (30 min), 0.59 → **0.40** (1 h), 0.52 → **0.41** (2 h).
+- **MAE:** the model beats naive every day since the current model went live on 02.12, by 9–14% at
+  30 min and 14–31% at 2 h.
+- **Jams:** the monitoring showed the gap behind section 3. The classifier caught jams better than
+  both naive and the map, but its signal did not reach the map. The orange lift fixes that.
 
 ### 5. Previous model against the current one (same rows, test period ending 01.12)
 
@@ -109,10 +134,12 @@ days of checks exist for those leads. "A week ago" is better at catching single 
 **Jams on future days.** A mean over past weeks smooths jams away: a segment red on 2 of 4 Tuesdays
 becomes orange. The 3-week forecast drew 0.3–0.8% of segments red in rush hours, against 2–3% in
 reality.
-- For every segment we now also compute **how often** it was red at that weekday and hour. Recent
-  weeks weigh more, and rare observations are shrunk towards the segment's usual level.
-- The segment is shown red when that share is ≥ 50%.
-- Backtest over 8 forecast days (7 M unit-hours, `long_red_backtest.py`):
+- For every segment we now also compute **how often** it was red (and jammed, ≥ 5.5) at that weekday
+  and hour. Recent weeks weigh more, and rare observations are shrunk towards the segment's usual
+  level.
+- The segment is shown **red** when it was red on ≥ 50% of similar days.
+- It is shown **at least orange** when it was jammed on ≥ 40% of similar days.
+- Backtest of the red threshold over 8 forecast days (7 M unit-hours, `long_red_backtest.py`):
 
 | Threshold on "was red in … of similar days" | Red in weekday peaks (reality 1.30%) | Red F1 in peaks | MAE cost |
 |---|---|---|---|
@@ -121,58 +148,69 @@ reality.
 | **≥ 50%** | **1.37%** | **0.45** | **+0.6%** |
 | ≥ 60% | 0.97% | 0.42 | +0.2% |
 
+- **Jam threshold 40%** (same backtest, red fixed at 50%): jams forecast 0.74% → 1.40% (reality
+  1.37%), jam F1 0.43 → 0.50 (weekday peaks 0.48 → 0.56), MAE +0.7%.
+- **Example:** for Monday 07.12 at 18:00 the forecast now shows 4.3% of segments jammed instead of
+  2.5%. The Monday before had 3.1% at 18:00, the snowy Friday 7.0%.
+
 **Correction for the next 48 hours** (`long_ml.py`). A model learns how recent deviations from the
 profile carry over. Example: the street was worse than usual yesterday (works, a new signal), so it
 will probably stay worse tomorrow.
 - It is retrained nightly and checked on the last two forecast days.
 - It is used only if it beats the profile by ≥ 2%.
 - Only 1–2 days ahead could be validated so far, so only the first 48 hours are corrected.
+- The nightly training sample was halved to 1.5 M rows: the gain is a few percent, so the doubled
+  time was not worth it.
 
 | Ahead | Typical week | **With correction** | Same as a week ago |
 |---|---|---|---|
 | 1 day | 0.213 | **0.190** (−10.5%) | 0.251 |
 | 2 days | 0.223 | **0.208** (−6.5%) | 0.256 |
 
-The first live nightly check (04.12, the last two forecast days, 0.46 M unit-hours) is more modest:
-MAE 0.240 → **0.230 (−4.4%)**, above the 2% bar, so the correction is on
-(`models_v2/long_ml_report.json`).
+Nightly live checks on the last two forecast days (`models_v2/long_ml_report.json`):
+- 04.12, 0.46 M unit-hours: MAE 0.240 → **0.230 (−4.4%)**;
+- 06.12, 0.30 M unit-hours: MAE 0.164 → **0.151 (−8.1%)**.
 
 ### 7. 90% prediction intervals
 
 The forecast comes with an interval: "with 90% probability between 4.1 and 6.8".
-- **Method:** a quantile XGBoost predicts the 5% and 95% of the change. A split-conformal offset is
-  then calibrated on the validation tail so that ~90% of targets fall inside.
+- **Method:** a quantile XGBoost predicts the 5% and 95% of the change.
+- **Calibration:** a split-conformal offset is calibrated on the validation tail **separately per
+  group** (Mondrian conformal). Groups are the current level (free / medium / jammed) × rush hour or
+  not, with ≥ 500 validation rows per group. One offset for all gave only 59–65% coverage on segments
+  that were jammed at forecast time.
 - **Use:** the map popup shows the interval; a route gets a time range from the same intervals.
 
-| Horizon | Coverage on the test set (target 90%) | Mean width | Coverage where the score changed by ≥ 0.5 |
-|---|---|---|---|
-| 30 min | 94.5% | 1.35 | 74% |
-| 1 h | 94.0% | 1.43 | 76% |
-| 1.5 h | 94.8% | 1.47 | 79% |
-| 2 h | 94.4% | 1.49 | 79% |
+| Horizon | Coverage on the test set (target 90%) | Mean width | Rush hours | Segments jammed at forecast time | Score changed by ≥ 0.5 |
+|---|---|---|---|---|---|
+| 30 min | 94.2% | 1.49 | 92.2% | 84.2% | 74% |
+| 1 h | 93.4% | 1.62 | 91.4% | 83.5% | 77% |
+| 1.5 h | 91.9% | 1.64 | 90.8% | 85.8% | 78% |
+| 2 h | 92.1% | 1.75 | 90.7% | 87.1% | 79% |
 
-The intervals are slightly conservative overall. They are least reliable exactly where traffic
+Live coverage was 93–95% every day (section 4). The intervals are least reliable exactly where traffic
 changes sharply, as expected.
 
 ### 8. Graph neural network (experiment, `gnn_v2.py`)
 
-A spatio-temporal GNN on the road graph, trained on a shared A100 with a 6 GB memory cap
-(25 minutes).
+A spatio-temporal GNN on the road graph, trained on a shared A100 with a 6 GB memory cap.
 - **Input:** the last 3 h of every segment, the typical value, the calendar and road attributes.
 - **Layers:** two graph layers over all neighbours, downstream and upstream segments.
 - **Output:** the change vs "as now" for all four horizons at once.
-- **Comparison:** scored on **the same 7.76 M test forecasts** as the production XGBoost, which was
-  trained only on data before this test period.
+- **Comparison:** `gnn_v2.py --with-xgb` also trains XGBoost on the same panel and split. Both are
+  scored on **the same 9.17 M test forecasts**, together with their average.
 
-| Horizon | **GNN** | XGBoost | Naive |
-|---|---|---|---|
-| 30 min | **0.286** | 0.292 | 0.344 |
-| 1 h | **0.300** | 0.308 | 0.404 |
-| 1.5 h | **0.305** | 0.313 | 0.435 |
-| 2 h | **0.311** | 0.317 | 0.458 |
+| Horizon | **GNN** | XGBoost | Average of both | Naive |
+|---|---|---|---|---|
+| 30 min | **0.327** | 0.338 | 0.329 | 0.385 |
+| 1 h | **0.347** | 0.356 | 0.348 | 0.450 |
+| 1.5 h | **0.354** | 0.373 | 0.360 | 0.482 |
+| 2 h | **0.361** | 0.368 | 0.361 | 0.508 |
 
-The GNN is 2–3% more accurate on every horizon, and better on congested targets too. The map still
-uses XGBoost: serving the GNN needs PyTorch in production and nightly training on the shared GPU.
+- **GNN vs XGBoost:** the GNN is 2–5% more accurate on every horizon.
+- **Ensemble:** averaging the two does not beat the GNN alone, so there is no ensemble.
+- **On the map:** still XGBoost. Serving the GNN needs PyTorch in production and nightly training on
+  the shared GPU.
 
 ### 9. Ideas that did not help (A/B on the same split)
 
@@ -182,18 +220,43 @@ uses XGBoost: serving the GNN needs PyTorch in production and nightly training o
 | + direction-aware neighbours (downstream / upstream), their change, 2-hop ring | 0.2922 | 0.3164 | dropped: no gain |
 | + up to 1500 trees (was 600) | 0.2915 | 0.3163 | kept (cap only; early stopping decides) |
 | without weather | 0.2913 | 0.3165 | weather kept: no effect yet (15 days, little rain or snow) |
+| GNN + XGBoost average (GNN split, section 8) | 0.329 vs GNN 0.327 | 0.361 vs 0.361 | not used: no gain over the GNN |
+| keep red at 30 min, 1 h, 2 h (section 3) | — | — | off: not confirmed on the test |
 
 ### 10. Where the model is still weak
 
-- **When a segment really is congested** (score ≥ 5.5), the regressor underestimates it.
-  - MAE on those cases is 2.31 at 30 min against 2.08 for naive, and 2.43 against 2.37 at 1 h.
-  - From 1.5 h on it is better: 2.47 against 2.62, and 2.48 against 2.81.
-  - The jam lift and the classifier exist because of this.
-- **Red is still below reality**: 2.7–2.9% in rush hours against 3.6%. The lift is kept
-  conservative.
-- **Weather** history (Open-Meteo, backfilled from 17.11) has little rain and almost no snow yet,
-  and only one confident **road closure** fell into the data so far. The model cannot learn their
-  effect yet; the closure features switch on automatically at ≥ 5 closures.
+- **When a segment really is congested** (score ≥ 5.5), the regressor alone underestimates it.
+  - MAE on those cases is 2.53 at 30 min against 1.96 for naive, and 2.75 against 2.58 at 2 h.
+  - The serving steps of section 3 exist because of this.
+- **Red is still below reality:** 0.9–1.3% on the map against 1.9%, and 2.2–2.5% in rush hours
+  against 4.5%. Jams overall (orange + red) are now close: 2.4–3.0% against 3.0%.
+- **Snow** is recorded since 03.12: 97 snowy half-hours on 4 days. In this training all of them fell
+  in the test part, so the model learns snow from the following nightly retrains. Weather, snow and
+  calendar features are not in the top features yet.
+- **Road closures:** only one confident closure fell into the data so far. The closure features
+  switch on automatically at ≥ 5 closures.
+
+### 11. Tools around the model
+
+- **Experiment log (MLflow).**
+  - **Logged for each training run:** parameters, per-horizon metrics (MAE, F1, interval coverage,
+    bootstrap CIs) and `report.json`.
+  - **Where:** the `mlflow` container (SQLite backend), UI on the server at `127.0.0.1:5001` through
+    an SSH tunnel.
+  - **Tests** log to a temporary folder, not to this log.
+- **"Why this forecast".**
+  - **Which forecasts:** notable ones only (score ≥ 4.5, or a change ≥ 1), about 12 700 per run.
+  - **How:** TreeSHAP contributions of the regressor are grouped into readable reasons: now, usual
+    for this time, neighbours, time and calendar, road, weather, closures. The top two are stored.
+  - **On the map:** the popup shows "почему: …". When a serving step of section 3 changed the score,
+    the popup also says that the jam classifier is sure of a jam (and, for "keep red", that the
+    segment is red now).
+- **Calendar.**
+  - **Sources:** public holidays of Kazakhstan are built in. Moved days off, school breaks and events
+    (matches, concerts) come from `data/v2/calendar.csv`.
+  - **Use:** model features `holiday`, `school_break`, `event`. In the 3-week profile a holiday counts
+    as a Sunday.
+- **Daily monitoring and alert:** section 4.
 
 ### What made the difference (worth knowing for the defence)
 
@@ -218,6 +281,10 @@ uses XGBoost: serving the GNN needs PyTorch in production and nightly training o
    with the Web Mercator formula. Its data was therefore ~21 km north of where it was labelled
    (northern outskirts instead of the centre). We found this by overlaying tiles on OpenStreetMap.
    V2 does all tile maths in EPSG:3395 and matches OSM roads 1:1.
+4. **Check what the map shows, not only the model.** The jam classifier had F1 0.55, but the map's
+   jam F1 was 0.31 and below naive: the classifier was computed and almost never drawn. Daily
+   monitoring of the *served* score made this visible. Lifting confident segments to orange took the
+   map to 0.55 for +0.3% MAE (section 3).
 
 ## How it works
 
@@ -263,9 +330,9 @@ every 30 min (collector)                                      daily / on demand
 | Recent history | current score, lags 30–90 min, change, mean / std / max over 3 h |
 | Same time before | a day ago, a week ago, causal mean for this half-hour and day type |
 | Neighbours | mean / max of adjacent segments (sharing a node) now and 30 min ago |
-| Calendar | time of day (sin / cos), weekday, weekend, horizon |
+| Calendar | time of day (sin / cos), weekday, weekend, horizon; public holiday, school break, event (calendar CSV) |
 | Road | class, direction, one-way, lanes, length, location |
-| Weather | temperature, precipitation |
+| Weather | temperature, precipitation, snowfall (last hour, 6 h, 24 h) |
 | Closures | the segment / its neighbours are under an announced closure at the target time |
 
 - **Closure features: causal and gated.** Only posts published before the forecast moment count.
@@ -284,9 +351,9 @@ or weather.
 
 | Tab | What it shows |
 |---|---|
-| Map | live traffic or forecast by segment and direction, with a 90% interval in the popup. Any date: past = what was, the next 2 h = the model's forecast, later = the 3-week forecast (red where usually red). Route A→B: shortest vs fastest with jams and closures, travel-time range, **"Когда выехать?"** (leave now or in 30–120 min). Layers: closures and **unusual jams** (purple: far above the forecast and not an everyday jam) |
+| Map | live traffic or forecast by segment and direction, with a 90% interval and **"почему"** (the top reasons) in the popup. Any date: past = what was, the next 2 h = the model's forecast, later = the 3-week forecast (red where usually red). Route A→B: shortest vs fastest with jams and closures, travel-time range, **"Когда выехать?"** (leave now or in 30–120 min). Layers: closures and **unusual jams** (purple: far above the forecast and not an everyday jam) |
 | Forecast | a street's history, short-term and 3-week forecast, closures on it |
-| Check | forecast vs reality: by horizon, by street and hour, manual 2GIS checks |
+| Check | forecast vs reality: by horizon, by street and hour, **daily live quality** (MAE vs naive, jam F1, interval coverage), manual 2GIS checks |
 | Closures | parsed closures with confidence; confirm / reject |
 | Models | metrics, baselines, what is served on the map |
 | Recommendations | hotspot streets with SHAP-based type |
@@ -311,11 +378,14 @@ python scripts/v2/predict_v2.py
 cd scripts/v2 && uvicorn api:app --port 8002                    # dashboard: http://localhost:8002
 ```
 
-- **Server:** `docker compose --profile server up -d --build` adds the `api` and `collector`
-  containers. `collector` runs `scrape_loop.sh`: snapshot → forecast → retraining → 3-week forecast
-  → closures. See [docs/DEPLOY_V2.md](docs/DEPLOY_V2.md).
+- **Server:** `docker compose --profile server up -d --build` adds the `api`, `collector` and
+  `mlflow` containers. `collector` runs `scrape_loop.sh`: snapshot → forecast → retraining → 3-week
+  forecast → monitoring → closures. See [docs/DEPLOY_V2.md](docs/DEPLOY_V2.md).
+- **Calendar:** moved days off, school breaks and events go to `data/v2/calendar.csv`
+  (format in `scripts/v2/calendar_example.csv`); it is re-read at every run.
 - **Tests:** `cd scripts/v2 && python test_v2.py` runs the offline checks: no leakage, live
-  features = training features, serving guard, closures, the synthetic "sticky" city. Add `--db` for
+  features = training features, serving guard, serving steps, intervals, bootstrap, reasons,
+  calendar, closures, the synthetic "sticky" city. Add `--db` for
   end-to-end against a separate test database.
 
 ## Repository
@@ -334,12 +404,14 @@ scripts/v2/            V2 (current)
   closures.py            Telegram road-closure parser (rules; Claude via closures_llm.py when a key is set)
   weather.py             Open-Meteo weather: backfill + live, OpenWeatherMap fallback
   incidents.py           unusual jams: far above the forecast, not an everyday jam
+  monitoring.py          daily live quality of the served forecast + Telegram alert
+  calendar_kz.py         holidays of Kazakhstan + calendar CSV (school breaks, events)
   gnn_v2.py              experiment: graph neural network vs XGBoost on the same test rows
   recommend_v2.py        SHAP-based street recommendations
   api.py, web/index.html FastAPI + MapLibre dashboard
   test_v2.py             offline / DB tests
 db/                    schema, routing functions, migrations
-deploy/, docker-compose.yml
+deploy/, docker-compose.yml   (deploy/mlflow.Dockerfile: MLflow tracking server)
 docs/V2_ROADMAP.md     full engineering log: decisions, experiments, metrics, incidents
 experiments/           V1 model comparison (RF / XGBoost / LightGBM / CatBoost, bootstrap CIs)
 train.py, app.py, scraper/   V1 (archived; git tag v1-tiles-z15)
@@ -354,11 +426,11 @@ train.py, app.py, scraper/   V1 (archived; git tag v1-tiles-z15)
   - each post is sent once and the result is cached;
   - without the key, the rule parser is used, and many of its closures get low confidence. Those are
     only shown, not used for routing, until a person confirms them.
-- **Weather.** The history (from 17.11) has little rain and almost no snow, so its effect cannot be
-  estimated yet.
-- **Sharp jams.** Jams are still slightly under-represented: in rush hours about 2.7–2.9% red
-  against 3.6% in reality. The lift is kept deliberately conservative, so that a busier day does
-  not turn the map red by mistake.
+- **Weather.** Snow has been recorded only since 03.12 (4 snowy days), so its effect cannot be
+  measured yet.
+- **Sharp jams.** Jams overall are now close to reality (2.4–3.0% of segments against 3.0%), but
+  red is still under-represented: 2.2–2.5% in rush hours against 4.5%. The lifts are tuned
+  conservatively, so that a busier day does not turn the map red by mistake.
 
 ## V1 (archived)
 

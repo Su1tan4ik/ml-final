@@ -29,15 +29,7 @@ HALF_LIFE_DAYS = 14.0
 K_SHRINK = 1.0          # prior strength, in "observations"
 SUNDAY = 6
 
-# Fixed-date public holidays of Kazakhstan (day off). Kurban ait (lunar calendar) and
-# government-moved working days change every year: add them to EXTRA_HOLIDAYS.
-FIXED_HOLIDAYS = {(1, 1), (1, 2), (1, 7), (3, 8), (3, 21), (3, 22), (3, 23), (5, 1), (5, 7),
-                  (5, 9), (7, 6), (8, 30), (10, 25), (12, 16)}
-EXTRA_HOLIDAYS: set[date] = set()
-
-
-def is_holiday(d: date) -> bool:
-    return (d.month, d.day) in FIXED_HOLIDAYS or d in EXTRA_HOLIDAYS
+from calendar_kz import is_holiday  # noqa: E402 — public holidays + data/v2/calendar.csv
 
 
 def day_type(local_days: pd.DatetimeIndex) -> np.ndarray:
@@ -91,6 +83,14 @@ def fit_profile(S: np.ndarray, slots: pd.DatetimeIndex, asof: pd.Timestamp | Non
 RED = 6.5
 
 
+def fit_share(S: np.ndarray, slots: pd.DatetimeIndex, level: float, asof: pd.Timestamp | None = None,
+              half_life: float = HALF_LIFE_DAYS) -> np.ndarray:
+    """Recency-weighted, shrunk share of past observations at that weekday / half-hour with a
+    score >= level (same machinery as the profile)."""
+    ind = np.where(np.isnan(S), np.nan, (S >= level).astype(np.float32)).astype(np.float32)
+    return fit_profile(ind, slots, asof=asof, half_life=half_life, empty=0.0, bounds=(0.0, 1.0))
+
+
 def fit_red_share(S: np.ndarray, slots: pd.DatetimeIndex, asof: pd.Timestamp | None = None,
                   half_life: float = HALF_LIFE_DAYS) -> np.ndarray:
     """R [units, 7, 48]: recency-weighted share of past observations at that weekday / half-hour
@@ -100,14 +100,22 @@ def fit_red_share(S: np.ndarray, slots: pd.DatetimeIndex, asof: pd.Timestamp | N
     return fit_profile(ind, slots, asof=asof, half_life=half_life, empty=0.0, bounds=(0.0, 1.0))
 
 
+JAM = 5.5
+JAM_SHARE_THRESHOLD = 0.4    # backtest 2026-12-05 (jam = score >= 5.5, red fixed at 0.5): jams forecast
+                             # 0.74% -> 1.40% (reality 1.37%), jam F1 0.43 -> 0.50 (peaks 0.48 -> 0.56), MAE +0.7%
 RED_SHARE_THRESHOLD = 0.5   # backtest 2026-12-02 (8 forecast days, 7 M unit-hours): weekday peaks red
                             # 0.58% -> 1.37% (reality 1.30%), red F1 0.37 -> 0.45, MAE +0.6%
 
 
-def red_lift(F: np.ndarray, Rh: np.ndarray, threshold: float = RED_SHARE_THRESHOLD) -> np.ndarray:
+def red_lift(F: np.ndarray, Rh: np.ndarray, threshold: float = RED_SHARE_THRESHOLD,
+             Jh: np.ndarray | None = None, jam_threshold: float | None = None) -> np.ndarray:
     """Show a segment red when it was red on at least `threshold` of similar past days (same
-    weekday and hour, recent weeks weigh more): the mean alone turns such jams orange."""
-    return np.where(Rh >= threshold, np.maximum(F, RED), F).astype(np.float32)
+    weekday and hour, recent weeks weigh more): the mean alone turns such jams orange. With Jh
+    (share of days with a jam, score >= 5.5) also at least orange where that share >= jam_threshold."""
+    out = F
+    if Jh is not None and jam_threshold is not None:
+        out = np.where(Jh >= jam_threshold, np.maximum(out, JAM), out)
+    return np.where(Rh >= threshold, np.maximum(out, RED), out).astype(np.float32)
 
 
 def predict_hours(P: np.ndarray, start_utc: pd.Timestamp, hours: int) -> np.ndarray:

@@ -12,12 +12,15 @@ Main entry points:
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
+
+from calendar_kz import flags as cal_flags
 
 SLOT = timedelta(minutes=30)
 PER_DAY = 48
@@ -42,10 +45,14 @@ FEATURES = [
     #  _directed / _hop2 stay for the graph neural network experiment, gnn_v2.py)
     # calendar of the target slot (Almaty local time)
     "hour_sin", "hour_cos", "dow", "is_weekend", "minutes_ahead",
+    # calendar of the target day (calendar_kz: public holidays + data/v2/calendar.csv)
+    "holiday", "school_break", "event",
     # static road attributes
     "highway", "dir", "oneway", "lanes", "length_m", "lat", "lon",
     # weather at origin
     "temp_c", "precip_1h",
+    # snow (Open-Meteo snowfall, cm): in the last hour / 6 h (roads stay slippery after it stops) / 24 h
+    "snow_1h", "snow_6h", "snow_24h",
 ]
 # Road closures from the city's Telegram channel (closures.py): the unit's own edge is closed at
 # the TARGET time / how many neighbouring units are. Only closures whose post was published by the
@@ -178,8 +185,10 @@ def load_matrix(conn, start: datetime, end: datetime, min_ok_share: float | None
     units["lanes"] = units["lanes"].astype(np.float32)
     units["highway"] = units["highway"].str.replace("_link", "").map(HIGHWAY_CODE).fillna(9).astype(np.int8)
 
-    weather = _sql("SELECT ts, temp_c, precip_1h FROM weather_obs WHERE ts BETWEEN %(a)s AND %(b)s",
-                          conn, params={"a": start, "b": end})
+    has_snow = conn.execute("SELECT count(*) FROM information_schema.columns WHERE table_name = 'weather_obs' "
+                            "AND column_name = 'snow_1h'").fetchone()[0] > 0      # migrate_006
+    weather = _sql("SELECT ts, temp_c, precip_1h" + (", snow_1h" if has_snow else "")
+                   + " FROM weather_obs WHERE ts BETWEEN %(a)s AND %(b)s", conn, params={"a": start, "b": end})
     w = weather_frame(slots, weather)
 
     return Panel(S, units, slots, w, _adjacency(units), load_closures(conn, units))
@@ -189,13 +198,19 @@ def weather_frame(slots: pd.DatetimeIndex, weather: pd.DataFrame) -> pd.DataFram
     """Weather per slot (row = slot position), gaps of up to 2 slots forward-filled. Values are cast
     to float32 first: pandas refuses to put float64 values like 9.32 into a float32 column
     (lossy setitem) — that broke live forecasting the moment weather started to arrive."""
-    w = pd.DataFrame(index=slots, columns=["temp_c", "precip_1h"], dtype=np.float32)
+    cols = ["temp_c", "precip_1h", "snow_1h"]
+    w = pd.DataFrame(index=slots, columns=cols, dtype=np.float32)
     if len(weather):
         ts = pd.to_datetime(weather["ts"], utc=True)
         ok = ts.isin(slots).values
-        w.loc[ts[ok], ["temp_c", "precip_1h"]] = (
-            weather.loc[ok, ["temp_c", "precip_1h"]].astype(np.float64).values.astype(np.float32))
-    return w.ffill(limit=2).reset_index(drop=True)
+        have = [c for c in cols if c in weather.columns]
+        w.loc[ts[ok], have] = weather.loc[ok, have].astype(np.float64).values.astype(np.float32)
+    w = w.ffill(limit=2).reset_index(drop=True)
+    # trailing snow sums up to and including each slot (hourly values sit in two half-hour slots: / 2)
+    s = w["snow_1h"]
+    w["snow_6h"] = (s.rolling(12, min_periods=6).sum() / 2).astype(np.float32)
+    w["snow_24h"] = (s.rolling(48, min_periods=24).sum() / 2).astype(np.float32)
+    return w
 
 
 def _directed(units: pd.DataFrame) -> tuple[sp.csr_matrix, sp.csr_matrix]:
@@ -312,13 +327,30 @@ def model_score(reg, df: pd.DataFrame, features: list[str], target: str) -> np.n
     return np.clip(target_base(df, target) + reg.predict(df[features]), FREE, 9.5)
 
 
-def interval_bounds(qmod, df: pd.DataFrame, features: list[str]) -> tuple[np.ndarray, np.ndarray]:
+def interval_group(df: pd.DataFrame, peak) -> np.ndarray:
+    """Calibration group of each row, known at forecast time: the naive level now (free / mid / jam)
+    x peak hour of the target (1 / 0). One conformal offset per group (Mondrian conformal) keeps
+    ~90% coverage for segments jammed now too, not just on average."""
+    base = naive_forecast(df)
+    level = np.where(base >= 5.5, "jam", np.where(base >= 2.5, "mid", "free"))
+    pk = np.broadcast_to(np.asarray(peak, dtype=bool), len(df)).astype(int).astype(str)
+    return np.char.add(np.char.add(level.astype(str), "|"), pk)
+
+
+def interval_bounds(qmod, df: pd.DataFrame, features: list[str], peak=None, target_ts=None) -> tuple[np.ndarray, np.ndarray]:
     """90% prediction interval of the score from the quantile model (xgb_q_h*.json): its 5% / 95%
-    quantiles of the change vs naive, widened by the conformal offset stored in the model file."""
+    quantiles of the change vs naive, widened by the conformal offset stored in the model file —
+    per calibration group when the file has them (peak: bool or array; or target_ts to derive it)."""
     b = qmod.get_booster()
     qhat = float(b.attr("conformal_qhat") or 0.0)
     base = naive_forecast(df).astype(np.float64)
     q = np.asarray(qmod.predict(df[features])).reshape(len(df), -1)
+    groups = json.loads(b.attr("conformal_qhat_groups")) if b.attr("conformal_qhat_groups") else None
+    if groups:
+        if peak is None:
+            ph = json.loads(b.attr("conformal_peak_hours") or "[]")
+            peak = target_ts is not None and lift_group(target_ts, ph) == "peak"
+        qhat = pd.Series(interval_group(df, peak)).map(groups).fillna(qhat).values.astype(np.float64)
     lo, hi = base + q[:, 0] - qhat, base + q[:, -1] + qhat
     return np.clip(np.minimum(lo, hi), FREE, 9.5), np.clip(np.maximum(lo, hi), FREE, 9.5)
 
@@ -337,6 +369,19 @@ def lift_group(target_ts, peak_hours) -> str:
     """'peak' for a weekday target time (Almaty) whose hour is one of peak_hours, else 'offpeak'."""
     loc = pd.Timestamp(target_ts).tz_convert("UTC") + pd.Timedelta(hours=ALMATY_UTC_OFFSET)
     return "peak" if loc.day_of_week < 5 and loc.hour in set(peak_hours) else "offpeak"
+
+
+def orange_lift(score: np.ndarray, p_congested: np.ndarray, threshold: float) -> np.ndarray:
+    """Where the jam classifier says "jam" (p >= its F1-tuned threshold) show at least orange (5.5):
+    the median regressor alone drew 2.3x fewer jams than there were (live check 03-05.12)."""
+    return np.where(p_congested >= threshold, np.maximum(score, 5.5), score)
+
+
+def keep_red(score: np.ndarray, p_congested: np.ndarray, cur: np.ndarray, p_min: float) -> np.ndarray:
+    """A segment red now stays red when the classifier is at least p_min sure of a jam."""
+    with np.errstate(invalid="ignore"):
+        m = (np.nan_to_num(cur) >= 6.5) & (p_congested >= p_min)
+    return np.where(m, np.maximum(score, 6.5), score)
 
 
 def jam_lift(score: np.ndarray, p_congested: np.ndarray, threshold: float, level: float) -> np.ndarray:
@@ -419,12 +464,15 @@ def build_rows(p: Panel, h: int, t_idx, with_target: bool = True,
             "hour_sin": np.float32(np.sin(2 * np.pi * hour / 24)),
             "hour_cos": np.float32(np.cos(2 * np.pi * hour / 24)),
             "dow": np.int8(local.dayofweek), "is_weekend": np.int8(local.dayofweek >= 5),
+            **dict(zip(("holiday", "school_break", "event"), map(np.int8, cal_flags(local.date())))),
             "minutes_ahead": np.int16(30 * h),
             "highway": static["highway"].values, "dir": static["dir"].values.astype(np.int8),
             "oneway": static["oneway"].values.astype(np.int8), "lanes": static["lanes"].values,
             "length_m": static["length_m"].values, "lat": static["lat"].values, "lon": static["lon"].values,
             "temp_c": p.weather["temp_c"].iloc[t] if t < len(p.weather) else np.nan,
             "precip_1h": p.weather["precip_1h"].iloc[t] if t < len(p.weather) else np.nan,
+            **{c: (p.weather[c].iloc[t] if c in p.weather and t < len(p.weather) else np.nan)
+               for c in ("snow_1h", "snow_6h", "snow_24h")},
             "closed": closed.astype(np.int8), "nb_closed": (p.adj @ closed).astype(np.float32),
         })
         f["unit"] = np.arange(n)

@@ -148,8 +148,9 @@ def main():
                                   min(int(r.n_px), 32767), *(min(int(v), 32767) for v in
                                   (r.n_free, r.n_slow, r.n_moderate, r.n_heavy, r.n_jam))))
         if weather:
-            cur.execute("""INSERT INTO weather_obs (ts, temp_c, humidity, wind_ms, precip_1h, visibility, description)
-                           VALUES (%(ts)s, %(temp_c)s, %(humidity)s, %(wind_ms)s, %(precip_1h)s, %(visibility)s, %(description)s)
+            cur.execute("""INSERT INTO weather_obs (ts, temp_c, humidity, wind_ms, precip_1h, snow_1h, visibility, description)
+                           VALUES (%(ts)s, %(temp_c)s, %(humidity)s, %(wind_ms)s, %(precip_1h)s, %(snow_1h)s, %(visibility)s,
+                                   %(description)s)
                            ON CONFLICT (ts) DO NOTHING""", {"ts": ts, **weather})
         cur.execute("""UPDATE scrape_run SET finished_at = clock_timestamp(), tiles_ok = %s, tiles_empty = %s,
                        tiles_err = %s, rows_written = %s WHERE run_id = %s""",

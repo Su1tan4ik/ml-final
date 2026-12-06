@@ -181,6 +181,14 @@
     Каждую ночь они сравниваются с тем, что потом показал Яндекс (выборка 10% участков, почасовые средние).
     Ориентир для прогноза на недели — «как в этот час неделю назад», для краткосрочного — «как в момент прогноза».</p>
   <div id="ev-note"></div>
+  <div class="card" style="margin-bottom:14px"><h3>Каждый день, все участки: краткосрочный прогноз против реальности</h3>
+    <p class="muted" style="margin:0 0 8px">Считается каждую ночь по всем прогнозам прошедшего дня. Если модель стала хуже «как сейчас» или 90%-интервал покрыл меньше 80% — приходит уведомление.</p>
+    <div class="grid g2">
+      <div class="chart"><canvas id="ch-lq"></canvas></div>
+      <table id="lq"><thead><tr><th>За 7 дней</th><th class="n">MAE модель</th><th class="n">MAE «как сейчас»</th>
+        <th class="n">F1 пробок: карта / классификатор / «как сейчас»</th><th class="n">F1 красного: карта / «как сейчас»</th>
+        <th class="n">Интервал 90%: всего / в пробке</th></tr></thead><tbody></tbody></table>
+    </div></div>
   <div class="grid g2">
     <div class="card"><h3>Прогноз на 3 недели: ошибка по дальности</h3><div class="chart"><canvas id="ch-ev-long"></canvas></div>
       <table id="ev-long" style="margin-top:8px"><thead><tr><th>Дней вперёд</th><th class="n">MAE прогноз</th><th class="n">MAE «неделю назад»</th>
@@ -513,6 +521,16 @@ map.on('click', async e => {
   const f = map.queryRenderedFeatures(box, { layers: ['traffic'] })[0];
   if (!f) return;
   const p = f.properties;
+  // "why this forecast": only for the model's short-term forecast (horizon select or a near-future date)
+  const hWhy = TRAFFIC && TRAFFIC.source && TRAFFIC.source.kind === 'short_forecast' ? TRAFFIC.source.h : (!AT() && H() ? H() : 0);
+  if (hWhy) setTimeout(async () => {
+    try {
+      const r = await api(`/api/reason?edge_id=${p.edge_id}&dir=${p.dir}&h=${hWhy}`);
+      const el = document.querySelector('.maplibregl-popup-content');
+      if (el && r.reasons.length) el.insertAdjacentHTML('beforeend', `<div class="muted" style="margin-top:4px"><b>почему:</b> ` +
+        r.reasons.map(x => esc(x.text) + (x.points == null ? '' : ` (${x.points > 0 ? '+' : ''}${fmt(x.points, 1)})`)).join('; ') + '</div>');
+    } catch (e) { /* no explanation for this segment */ }
+  }, 0);
   const dirTxt = p.dir == 0 ? 'одностороннее / по оси' : 'одно из двух направлений';
   new maplibregl.Popup({ maxWidth: '280px' }).setLngLat(e.lngLat).setHTML(
     `<b>${esc(p.name || p.highway)}</b><br><span class="muted">${esc(p.highway)} · ${dirTxt}</span><br>` +
@@ -722,7 +740,27 @@ async function drawStreet(name) {
 
 // ---------------------------------------------------------------- CHECK (forecast vs reality, 2GIS)
 const leadTxt = d => d === 1 ? '1 день' : d < 5 ? `${d} дня` : `${d} дней`;
+async function loadLiveQuality() {
+  let q;
+  try { q = await api('/api/live_quality?days=30'); } catch (e) { return; }
+  const pct = x => x == null ? '—' : `${fmt(100 * x, 0)}%`;
+  $('lq').querySelector('tbody').innerHTML = q.summary.map(r => `<tr><td>+${30 * r.h} мин</td>
+    <td class="n ${r.mae < r.mae_naive ? 'better' : 'worse'}">${fmt(r.mae, 3)}</td><td class="n">${fmt(r.mae_naive, 3)}</td>
+    <td class="n">${fmt(r.f1_jam, 2)} / ${fmt(r.f1_jam_classifier, 2)} / ${fmt(r.f1_jam_naive, 2)}</td>
+    <td class="n">${fmt(r.f1_red, 2)} / ${fmt(r.f1_red_naive, 2)}</td>
+    <td class="n">${pct(r.coverage)} / ${pct(r.coverage_jammed_now)}</td></tr>`).join('')
+    || '<tr><td colspan="6" class="muted">Появится после первой ночной сверки.</td></tr>';
+  const days = [...new Set(q.daily.map(r => r.day))];
+  const pick = (h, k) => days.map(d => (q.daily.find(r => r.day === d && r.h === h) || {})[k]);
+  chart('ch-lq', { type: 'line', data: { labels: days, datasets: [
+      { label: 'модель +30 мин', data: pick(1, 'mae'), borderColor: '#3d8bff' },
+      { label: '«как сейчас» +30', data: pick(1, 'mae_naive'), borderColor: '#3d8bff', borderDash: [4, 4] },
+      { label: 'модель +2 ч', data: pick(4, 'mae'), borderColor: '#f0821e' },
+      { label: '«как сейчас» +2 ч', data: pick(4, 'mae_naive'), borderColor: '#f0821e', borderDash: [4, 4] }] },
+    options: { maintainAspectRatio: false, scales: { y: { beginAtZero: true, title: { display: true, text: 'MAE по дням, балл' } } } } });
+}
 async function loadCheck() {
+  loadLiveQuality();
   const ev = await api('/api/eval');
   const runs = ev.runs, bf = runs.filter(r => r.backfill).length;
   $('ev-note').innerHTML = `<div class="note">Прогнозов на 3 недели: <b>${runs.length}</b>${bf ? ` (из них ${bf} рассчитаны задним числом по данным, которые были на тот день)` : ''}.
