@@ -13,7 +13,7 @@ pinned: false
 Students: Demessinov Rakhymzhan (23B031273), Kuantayev Sultan (23B031521)
 
 A system that collects live traffic for **every street segment of Almaty** every 30 minutes,
-forecasts congestion **30 min, 1 h, 1.5 h and 2 h** and **3 weeks** ahead, plans **A → B routes around
+forecasts congestion **30 min … 2 h**, **3–10 h (today, from the current state)** and **3 weeks** ahead, plans **A → B routes around
 current and forecast jams and announced road closures**, and checks its own forecasts against
 what actually happened. It runs 24/7 on a server: collector, PostgreSQL/PostGIS/pgRouting,
 model retraining and the web dashboard.
@@ -117,6 +117,58 @@ Every stored forecast is compared with the snapshot taken at its target time.
 
 The previous model lost to the naive forecast at 30 min and drew almost no red. That is why the map
 used to show "as now".
+
+### 5a. Forecast for today, 3–10 h ahead (`models_v2/day`)
+
+Beyond 2 h the map used to show the 3-week forecast: a typical week, the same for every Sunday at
+18:00. Separate models now forecast **3, 4, … 10 h ahead from the current state of the roads**. At
+noon they forecast this evening: 18:00 is today's 18:00, not the average one.
+
+- **Models:** one XGBoost per hourly horizon.
+- **Runs:** every 30 min, alternating :00 and :30 origins, so together they reach every half-hour
+  target. The map takes the latest forecast for that exact half-hour.
+- **Training:** nightly after the short-term models, on 2 M rows.
+- **Storage:** the rows are kept for 48 h.
+
+**What the model learns matters here.** A/B at 6 h ahead, the same rows:
+
+| Target | MAE |
+|---|---|
+| change vs "as now" (the short-term setup) | 0.420 |
+| the score itself | 0.423 |
+| **change vs "typical for this time"** (`--target residual_profile`) | **0.387** |
+| "typical for this time" alone | 0.385 |
+
+Six hours ahead "as now" is a poor anchor: the model has to relearn the whole daily curve. Anchored
+on the typical value, it only learns how today's deviation carries over.
+
+**Against what the map would otherwise show.** Training loads the stored 3-week forecast as the map
+showed it, and compares both on the same 5.5 M test half-hours (03.12–06.12).
+
+| Ahead | MAE model alone | MAE map (with jam lifts) | MAE 3-week forecast | Jam F1: map / 3-week | On the map |
+|---|---|---|---|---|---|
+| 3 h | 0.366 | 0.402 | 0.387 | 0.50 / 0.34 | no (+3.7%) |
+| 4 h | 0.364 | 0.393 | 0.387 | 0.49 / 0.34 | yes |
+| 5 h | 0.384 | 0.404 | 0.387 | 0.49 / 0.34 | no (+4.2%) |
+| 6 h | 0.375 | 0.390 | 0.387 | 0.47 / 0.34 | yes |
+| 7 h | 0.372 | 0.394 | 0.387 | 0.48 / 0.34 | yes |
+| 8 h | 0.361 | 0.387 | 0.387 | 0.47 / 0.34 | yes |
+| 9 h | 0.358 | 0.385 | 0.387 | 0.47 / 0.34 | yes |
+| 10 h | 0.369 | 0.397 | 0.387 | 0.48 / 0.34 | yes |
+
+- **Model alone:** 1–7% more accurate than the 3-week forecast on most horizons (column measured on
+  the whole test period).
+- **Jams:** the map finds them much better. The 3-week forecast draws 1.0% of segments jammed
+  against 2.8% in reality; the map draws 2.0–2.9%.
+- **The rule:** a horizon goes on the map when the map costs at most +3% MAE against the 3-week
+  forecast and its jam F1 is higher by ≥ 0.02. This is the trade the short-term jam lifts are
+  allowed (section 3).
+  - It was extended to these horizons after seeing the results above.
+  - A strict "lower MAE" rule would serve 2–3 of the 8 horizons.
+- **Not on the map:** horizons that fail the rule write nothing, and the map keeps the 3-week
+  forecast there.
+- **Live check:** monitoring compares these forecasts with the 3-week forecast every night, and a
+  Telegram alert fires when they lose.
 
 ### 6. 3-week forecast ("typical week")
 
@@ -351,7 +403,7 @@ or weather.
 
 | Tab | What it shows |
 |---|---|
-| Map | live traffic or forecast by segment and direction, with a 90% interval and **"почему"** (the top reasons) in the popup. Any date: past = what was, the next 2 h = the model's forecast, later = the 3-week forecast (red where usually red). Route A→B: shortest vs fastest with jams and closures, travel-time range, **"Когда выехать?"** (leave now or in 30–120 min). Layers: closures and **unusual jams** (purple: far above the forecast and not an everyday jam) |
+| Map | live traffic or forecast by segment and direction, with a 90% interval and **"почему"** (the top reasons) in the popup. Any date: past = what was, the next 2 h = the short-term model, 3–10 h = the "today" models where they passed their test, later = the 3-week forecast (red where usually red). Route A→B: shortest vs fastest with jams and closures, travel-time range, **"Когда выехать?"** (leave now or in 30–120 min). Layers: closures and **unusual jams** (purple: far above the forecast and not an everyday jam) |
 | Forecast | a street's history, short-term and 3-week forecast, closures on it |
 | Check | forecast vs reality: by horizon, by street and hour, **daily live quality** (MAE vs naive, jam F1, interval coverage), manual 2GIS checks |
 | Closures | parsed closures with confidence; confirm / reject |
@@ -397,7 +449,7 @@ scripts/v2/            V2 (current)
   build_graph.py         OSM ways → routable graph (intersections, ≤150 m pieces, lanes)
   features_v2.py         features from a dense unit × slot matrix (+ neighbours, closures)
   train_v2.py            training, baselines, serving guard, report.json
-  predict_v2.py          live forecasts every 30 min
+  predict_v2.py          live forecasts every 30 min (--models models_v2/day: 3-10 h ahead)
   forecast_long.py       3-week hourly forecast (red where usually red) + nightly forecast-vs-fact evaluation
   long_ml.py             nightly correction of the next 48 h of the 3-week forecast (+ backtest)
   long_red_backtest.py   backtest of the "red share" threshold for future days
