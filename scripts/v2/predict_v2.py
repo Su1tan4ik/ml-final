@@ -47,14 +47,19 @@ def choose(report: dict | None, h: int) -> tuple[bool, bool]:
     "as now" forecast on the held-out test period of its last training. Early on (< ~1 day of
     data) the model cannot know the daily pattern and loses; serving it would make the map
     worse than doing nothing. After a retrain where it wins, it is served automatically.
-    Beyond the short horizons the map would otherwise show the typical week, so the model must
-    also beat "typical for this time" (time_profile) there."""
+    Beyond the short horizons the map would otherwise show the 3-week forecast, so the model (as
+    served, with the jam lifts) must beat it on the same test rows; without that comparison in the
+    report, it must beat "typical for this time" (time_profile)."""
     r = ((report or {}).get("horizons") or {}).get(str(h)) or {}
     reg, cls = r.get("regression") or {}, r.get("classification") or {}
     use_reg = bool(reg) and reg["xgboost"]["mae"] < reg["naive_now"]["mae"]
     if use_reg and h > max(SHORT_HORIZONS):
-        prof = (reg.get("time_profile") or {}).get("mae")
-        use_reg = prof is not None and reg["xgboost"]["mae"] < prof
+        lf = reg.get("long_forecast")
+        if lf:
+            use_reg = lf["mae_map_same_rows"] < lf["mae"]
+        else:
+            prof = (reg.get("time_profile") or {}).get("mae")
+            use_reg = prof is not None and reg["xgboost"]["mae"] < prof
     use_cls = bool(cls) and cls["xgboost"]["f1"] > cls["naive_now"]["f1"]
     return use_reg, use_cls
 
@@ -163,12 +168,15 @@ def main(models: Path = MODELS):
     panel = extend(panel, max(meta["horizons"]))
     hist = _slot_hist(panel.S, panel.slots)
 
+    long_set = max(meta["horizons"]) > max(SHORT_HORIZONS)
     rows, served, why = [], {}, []
     for h in meta["horizons"]:
         X = build_rows(panel, h, [t], with_target=False, hist=hist, unit_mask=mask)
         if not len(X):
             continue
         use_reg, use_cls = choose(report, h)
+        if long_set and not use_reg:            # beyond 2 h "as now" is far worse than the typical week:
+            continue                            # write nothing, the map then shows the 3-week forecast
         use_cls = use_cls and str(h) in meta.get("thresholds", {}) and (models / f"xgb_cls_h{h}.json").exists()
         reg = cls = None
         if use_reg:
@@ -202,11 +210,10 @@ def main(models: Path = MODELS):
     df = pd.concat(rows, ignore_index=True)
     # replace only this run's targets: rows of the other model set for the same origin stay
     mine = sorted({pd.Timestamp(x).to_pydatetime() for x in df["target_ts"]})
-    long_run = max(meta["horizons"]) > max(SHORT_HORIZONS)
     with connect() as conn, conn.cursor() as cur:
         cur.execute("DELETE FROM forecast WHERE made_at = %s AND target_ts = ANY(%s)", (hi, mine))
         cur.execute("DELETE FROM forecast WHERE made_at < %s", (hi - timedelta(days=FORECAST_KEEP_DAYS),))
-        if long_run:                             # narrow window on the made_at index; misses go at 28 days
+        if long_set:                             # narrow window on the made_at index; misses go at 28 days
             old = hi - timedelta(hours=DAY_KEEP_HOURS)
             cur.execute("DELETE FROM forecast WHERE made_at >= %s AND made_at < %s "
                         "AND target_ts > made_at + %s", (old - timedelta(hours=2), old,

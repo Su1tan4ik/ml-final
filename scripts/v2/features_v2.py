@@ -308,8 +308,12 @@ def naive_forecast(df: pd.DataFrame) -> np.ndarray:
 #                      Traffic is highly persistent, so learning the deviation from "as now"
 #                      is easier; with early stopping the model shrinks to ~0 where it has
 #                      nothing to add, i.e. it falls back to the naive forecast by itself.
+#   "residual_profile" — the change relative to "typical for this time" (slot_hist_mean, else now):
+#                      for hours ahead "as now" is a poor anchor, the typical value of the target
+#                      slot is a good one, and the model learns how today's deviation carries over.
 TARGET_ABSOLUTE = "absolute"
 TARGET_RESIDUAL = "residual_naive"
+TARGET_PROFILE = "residual_profile"
 
 # Horizons in half-hour steps. Short-term models (models_v2/) cover 30 min .. 2 h; the "today"
 # models (models_v2/day/) forecast 3 .. 10 h ahead from the current state, so that this evening is a
@@ -320,9 +324,11 @@ DAY_HORIZONS = [6, 8, 10, 12, 14, 16, 18, 20]
 
 
 def target_base(df: pd.DataFrame, target: str) -> np.ndarray:
-    """What the model output is added to: naive forecast for residual models, 0 otherwise."""
+    """What the model output is added to: naive forecast, the typical value, or 0."""
     if target == TARGET_RESIDUAL:
         return naive_forecast(df).astype(np.float64)
+    if target == TARGET_PROFILE:
+        return df["slot_hist_mean"].fillna(df["cur"]).fillna(FREE).values.astype(np.float64)
     if target == TARGET_ABSOLUTE:
         return np.zeros(len(df))
     raise ValueError(f"unknown model target {target!r}")
@@ -346,11 +352,12 @@ def interval_group(df: pd.DataFrame, peak) -> np.ndarray:
 
 def interval_bounds(qmod, df: pd.DataFrame, features: list[str], peak=None, target_ts=None) -> tuple[np.ndarray, np.ndarray]:
     """90% prediction interval of the score from the quantile model (xgb_q_h*.json): its 5% / 95%
-    quantiles of the change vs naive, widened by the conformal offset stored in the model file —
-    per calibration group when the file has them (peak: bool or array; or target_ts to derive it)."""
+    quantiles of the change vs its base (naive, or the typical value for "residual_profile" models),
+    widened by the conformal offset stored in the model file — per calibration group when the file
+    has them (peak: bool or array; or target_ts to derive it)."""
     b = qmod.get_booster()
     qhat = float(b.attr("conformal_qhat") or 0.0)
-    base = naive_forecast(df).astype(np.float64)
+    base = target_base(df, b.attr("target") or TARGET_RESIDUAL)
     q = np.asarray(qmod.predict(df[features])).reshape(len(df), -1)
     groups = json.loads(b.attr("conformal_qhat_groups")) if b.attr("conformal_qhat_groups") else None
     if groups:

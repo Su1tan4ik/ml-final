@@ -38,9 +38,11 @@ LOCK="$M/.train.lock"   # directory lock (mkdir is atomic; flock is missing on m
       (
         "$PY" train_v2.py --days 28; echo "train exit $?"
         [ -f "$M/meta.json" ] && { "$PY" recommend_v2.py; echo "recommend exit $?"; }
-        # "today" models: 3-10 h ahead from the current state (served only where they beat the typical week)
+        # "today" models: 3-10 h ahead, change vs typical from the current state (served only where they
+        # beat the 3-week forecast that the map shows otherwise)
         grep -q '"small_data": true' "$M/report.json" 2>/dev/null || {
-          "$PY" train_v2.py --days 28 --horizons 6 8 10 12 14 16 18 20 --out "$M/day" --max-train-rows 2000000
+          "$PY" train_v2.py --days 28 --horizons 6 8 10 12 14 16 18 20 --out "$M/day" --max-train-rows 2000000 \
+            --target residual_profile
           echo "train day exit $?"; }
         rmdir "$LOCK"
       ) >> "$LOG" 2>&1 < /dev/null &

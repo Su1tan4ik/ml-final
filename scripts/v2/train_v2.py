@@ -45,7 +45,7 @@ from sklearn.metrics import (f1_score, mean_absolute_error, mean_squared_error, 
 
 from common import ROOT
 from db import connect
-from features_v2 import (CLOSURE_FEATURES, FEATURES, FREE, GOOD_SLOT_SHARE, SHORT_HORIZONS, TARGET_ABSOLUTE, TARGET_RESIDUAL, _slot_hist,
+from features_v2 import (ALMATY_UTC_OFFSET, CLOSURE_FEATURES, FEATURES, FREE, GOOD_SLOT_SHARE, SHORT_HORIZONS, TARGET_ABSOLUTE, TARGET_PROFILE, TARGET_RESIDUAL, _slot_hist,
                          build_rows, closures_in, color_level, interval_bounds, interval_group, jam_lift, keep_red, lift_group,
                          load_matrix,
                          orange_lift,
@@ -83,6 +83,39 @@ LIFT_RED_RATE_CAP = 0.75          # on validation: at most 75% of the observed r
 MIN_CLOSURES_FOR_FEATURE = 5      # closure features join the model once the train period has this many
 
 
+def fill_long(L, panel, start, edge_ids, dirs, scores, k0):
+    """Write one 3-week forecast run into L (units x slots): for the slots of its Almaty day from its
+    start on, the hourly value the map showed then. scores[:, i] = hour k0 + i (1-based, from start)."""
+    day0 = (pd.Timestamp(start).tz_convert("UTC") + pd.Timedelta(hours=ALMATY_UTC_OFFSET)).normalize() \
+        - pd.Timedelta(hours=ALMATY_UTC_OFFSET)
+    slots = panel.slots
+    js = np.where((slots >= max(pd.Timestamp(start), day0)) & (slots < day0 + pd.Timedelta(days=1)))[0]
+    if not len(js):
+        return
+    pos = pd.MultiIndex.from_frame(panel.units[["edge_id", "dir"]]).get_indexer(
+        pd.MultiIndex.from_arrays([np.asarray(edge_ids), np.asarray(dirs)]))
+    ok = pos >= 0
+    k = ((slots[js] - pd.Timestamp(start)) // pd.Timedelta(hours=1)).astype(int) + 1 - k0
+    good = (k >= 0) & (k < scores.shape[1])
+    L[np.ix_(pos[ok], js[good])] = scores[ok][:, k[good]] / 100.0
+
+
+def load_long_forecast(conn, panel, days=10):
+    """What the map showed beyond the model horizons at each slot of the last `days` days: the
+    3-week forecast made that Almaty morning. Units x slots, NaN where there was none. The "today"
+    models (3-10 h) are served only if they beat it on the same test rows."""
+    L = np.full(panel.S.shape, np.nan, dtype=np.float32)
+    since = panel.slots[-1] - pd.Timedelta(days=days)
+    for made_on, start in conn.execute("SELECT made_on, start_ts FROM forecast_long_run WHERE start_ts >= %s "
+                                       "ORDER BY made_on", (since.to_pydatetime(),)).fetchall():
+        rows = conn.execute("SELECT edge_id, dir, score[1:30] FROM forecast_long WHERE made_on = %s", (made_on,)).fetchall()
+        if rows:
+            fill_long(L, panel, start, [r[0] for r in rows], [r[1] for r in rows],
+                      np.array([r[2] for r in rows], dtype=np.float32), 1)
+    print(f"3-week forecast as shown on the map: {np.isfinite(L).any(0).sum()} slots")
+    return L
+
+
 def reg_metrics(y, p):
     return {"mae": round(float(mean_absolute_error(y, p)), 4),
             "rmse": round(float(np.sqrt(mean_squared_error(y, p))), 4),
@@ -108,8 +141,9 @@ def main():
     ap.add_argument("--horizons", type=int, nargs="+", default=[1, 2, 3, 4])
     ap.add_argument("--days", type=float, help="use only the last N days")
     ap.add_argument("--max-train-rows", type=int, default=MAX_TRAIN_ROWS)
-    ap.add_argument("--target", choices=[TARGET_RESIDUAL, TARGET_ABSOLUTE], default=TARGET_RESIDUAL,
-                    help="what the regressor learns: change vs naive (default) or the score itself")
+    ap.add_argument("--target", choices=[TARGET_RESIDUAL, TARGET_PROFILE, TARGET_ABSOLUTE], default=TARGET_RESIDUAL,
+                    help="what the regressor learns: change vs naive (default), change vs typical "
+                         "(residual_profile, for hours ahead) or the score itself")
     ap.add_argument("--objective", choices=OBJECTIVES, default=OBJECTIVE,
                     help="XGBoost regression objective (default: absolute error = optimises MAE)")
     ap.add_argument("--compare", action="store_true",
@@ -124,8 +158,10 @@ def main():
         if a.days:
             lo = max(lo, hi - timedelta(days=a.days))
         panel = load_matrix(conn, lo, hi, min_ok_share=GOOD_SLOT_SHARE)   # partial scrapes = missing
+        long_fc = load_long_forecast(conn, panel) if max(a.horizons) > max(SHORT_HORIZONS) else None
     a.out.mkdir(parents=True, exist_ok=True)
-    run(panel, a.horizons, a.max_train_rows, a.out, target=a.target, objective=a.objective, compare=a.compare)
+    run(panel, a.horizons, a.max_train_rows, a.out, target=a.target, objective=a.objective, compare=a.compare,
+        long_fc=long_fc)
 
 
 def log_mlflow(report, report_path, feats, target, objective, max_train_rows):
@@ -151,6 +187,8 @@ def log_mlflow(report, report_path, feats, target, objective, max_train_rows):
                 g, c, j, iv = r["regression"], r.get("classification") or {}, r.get("jam_lift") or {}, r.get("interval") or {}
                 m = {"mae": g["xgboost"]["mae"], "mae_naive": g["naive_now"]["mae"], "r2": g["xgboost"]["r2"],
                      "mae_profile": g["time_profile"]["mae"], "best_iteration": g["best_iteration"]}
+                if g.get("long_forecast"):
+                    m.update(mae_long_forecast=g["long_forecast"]["mae"], mae_map_vs_long=g["long_forecast"]["mae_map_same_rows"])
                 if c:
                     m.update(cls_f1=c["xgboost"]["f1"], cls_f1_naive=c["naive_now"]["f1"], cls_roc_auc=c["xgboost"].get("roc_auc"))
                 if j:
@@ -323,15 +361,17 @@ QUANTILES = (0.05, 0.95)
 INTERVAL_COVERAGE = 0.90
 
 
-def fit_interval(fit, val, feats, peak_val=None, peak_hours=()):
-    """Quantile XGBoost for the 5% / 95% change vs naive + split-conformal offset from the
-    validation tail (CQR): the interval [lo - qhat, hi + qhat] covers ~90% of validation targets
-    by construction; the test coverage is reported honestly."""
+def fit_interval(fit, val, feats, peak_val=None, peak_hours=(), target=TARGET_RESIDUAL):
+    """Quantile XGBoost for the 5% / 95% change vs the regressor's base (naive, or the typical value)
+    + split-conformal offset from the validation tail (CQR): the interval [lo - qhat, hi + qhat]
+    covers ~90% of validation targets by construction; the test coverage is reported honestly."""
+    if target == TARGET_ABSOLUTE:
+        target = TARGET_RESIDUAL
     qm = xgb.XGBRegressor(**dict(REG_PARAMS, objective="reg:quantileerror",
                                  quantile_alpha=np.array(QUANTILES)))
-    qm.fit(fit[feats], fit["y"] - naive_forecast(fit), eval_set=[(val[feats], val["y"] - naive_forecast(val))],
+    qm.fit(fit[feats], fit["y"] - target_base(fit, target), eval_set=[(val[feats], val["y"] - target_base(val, target))],
            verbose=False)
-    base = naive_forecast(val).astype(np.float64)
+    base = target_base(val, target)
     q = np.asarray(qm.predict(val[feats])).reshape(len(val), -1)
     y = val["y"].values
     err = np.maximum(base + q[:, 0] - y, y - base - q[:, -1])     # > 0 = target outside the raw band
@@ -341,7 +381,7 @@ def fit_interval(fit, val, feats, peak_val=None, peak_hours=()):
     # segments jammed now get ~90% coverage too (one global offset gave them 74-84% live)
     g = interval_group(val, peak_val if peak_val is not None else False)
     groups = {k: conf_q(err[g == k]) for k in np.unique(g) if (g == k).sum() >= 500}
-    qm.get_booster().set_attr(conformal_qhat=str(qhat), target=TARGET_RESIDUAL,
+    qm.get_booster().set_attr(conformal_qhat=str(qhat), target=target,
                               quantiles=json.dumps(list(QUANTILES)),
                               conformal_qhat_groups=json.dumps(groups),
                               conformal_peak_hours=json.dumps([int(x) for x in peak_hours]))
@@ -358,7 +398,7 @@ def interval_metrics(y, lo, hi, mask=None):
 
 
 def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_RESIDUAL, objective=OBJECTIVE,
-        compare=False):
+        compare=False, long_fc=None):
     t0 = time.time()
     final, out = out, out / ".staging"           # write here, publish() at the end
     shutil.rmtree(out, ignore_errors=True)
@@ -524,9 +564,16 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
             print(f"h={h}: too few congested examples for a classifier")
 
         res_h["bootstrap_95ci"] = bootstrap_ci(test["t"].values, y, pred, naive, served_test)
+        if long_fc is not None:                  # beyond 2 h the map otherwise shows the 3-week forecast
+            lf = long_fc[test["unit"].values, test["t"].values + h]
+            m = np.isfinite(lf)
+            if m.sum() >= 1000:
+                res_h["regression"]["long_forecast"] = {
+                    "mae": round(float(mean_absolute_error(y[m], lf[m])), 4),
+                    "mae_map_same_rows": round(float(mean_absolute_error(y[m], served_test[m])), 4), "n": int(m.sum())}
 
         # 90% prediction interval (quantile model + conformal offset); served if test coverage is sane
-        qm = fit_interval(fit, val, feats, pk_val, peak_hours)
+        qm = fit_interval(fit, val, feats, pk_val, peak_hours, target)
         lo, hi = interval_bounds(qm, test, feats, peak=pk_test)
         res_h["interval"] = {"target_coverage": INTERVAL_COVERAGE, "quantiles": list(QUANTILES),
                              "conformal_qhat": round(float(qm.get_booster().attr("conformal_qhat")), 4),
@@ -548,7 +595,10 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
         r = res_h["regression"]
         c = res_h["classification"]
         print(f"h={h} ({30 * h} min): MAE xgb {r['xgboost']['mae']} vs naive {r['naive_now']['mae']} "
-              f"vs profile {r['time_profile']['mae']} | R2 {r['xgboost']['r2']} vs {r['naive_now']['r2']}"
+              f"vs profile {r['time_profile']['mae']}"
+              + (lambda lf: f" | map {lf['mae_map_same_rows']} vs 3-week forecast {lf['mae']} on {lf['n']:,} rows"
+                 if lf else "")(r.get("long_forecast"))
+              + f" | R2 {r['xgboost']['r2']} vs {r['naive_now']['r2']}"
               + (f" | F1 {c['xgboost']['f1']} vs naive {c['naive_now']['f1']} (thr {c['threshold']})" if c else "")
               + ("".join(f" | {k}: MAE {v['mae']}" for k, v in r["variants"].items()) if compare else "")
               + _lift_note(res_h.get("jam_lift"))
