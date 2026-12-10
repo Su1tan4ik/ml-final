@@ -26,6 +26,7 @@ import numpy as np
 import pandas as pd
 from PIL import Image, ImageDraw
 
+from city import CENTRE
 from common import (CLASS_NAMES, CLASS_SCORE, OSM, ROOT, V2DATA, ZOOM, fetch_tile,
                     m_per_px, to_px, traffic_classes)
 
@@ -34,7 +35,7 @@ CENTRE_M = 1.0      # |offset| below this -> direction unknown (dir 0)
 # Yandex does not colour these (stage 1); mapping them would steal pixels from real streets
 SKIP_HIGHWAY = {"service", "living_street"}
 MIN_PX = 3          # (edge, dir) with fewer coloured pixels = crossing-street noise, dropped
-LAT_REF = 43.25
+LAT_REF = CENTRE[0]   # metres per pixel are taken at the city's latitude
 
 
 def load_edges():

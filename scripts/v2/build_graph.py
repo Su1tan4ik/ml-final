@@ -21,9 +21,11 @@ import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from city import CITY, ROADS_FILE
+
 ROOT = Path(__file__).resolve().parents[2]
 OSM = ROOT / "data" / "osm"
-ROADS = OSM / "almaty_roads.geojson"
+ROADS = OSM / ROADS_FILE              # data/osm/<city>_roads.geojson (city.py)
 
 # rough free-flow speeds (km/h) — used only for the time-based A* demo
 SPEED = {"motorway": 90, "trunk": 80, "primary": 60, "secondary": 50, "tertiary": 40,
@@ -204,6 +206,8 @@ def main():
         if not e["oneway"]:
             adj[e["target"]].append((e["source"], e))
     ids = [n for n in coord if adj[n]]
+    if CITY != "almaty":                  # the route check below uses two Almaty crossings
+        return
     # A: Abay x Dostyk area; B: Al-Farabi x Rozybakiev area
     A, B = (43.2400, 76.9570), (43.2050, 76.8960)
     a, b = nearest(coord, *A, ids), nearest(coord, *B, ids)
