@@ -170,6 +170,64 @@ showed it, and compares both on the same 5.5 M test half-hours (03.12–06.12).
 - **Live check:** monitoring compares these forecasts with the 3-week forecast every night, and a
   Telegram alert fires when they lose.
 
+### 5b. Accuracy round (09–10.12): new features and a red classifier
+
+**Why.** On the live map the model found about 6 jams of 10, but only **1 red jam of 4**. Red
+was drawn from the classifier "will there be a jam at all (≥ 5.5)", a wider target than red (≥ 6.5).
+
+**How it was tested.** `exp_accuracy.py` uses the same out-of-time split as training. Test: 05.12
+11:00 – 09.12 23:00 Almaty, two weekend days and 2.5 weekdays, 11.4 M forecasts per horizon. Every
+variant is trained on the same rows: 3 M fit + 0.5 M validation for 30 min and 2 h, 1.5 M + 0.26 M for 6 h.
+Map = regressor + "at least orange" where the jam classifier is sure + "red" where a classifier is
+sure. Thresholds are tuned on validation.
+
+Candidate features. All of them are known at the forecast moment, and "typical" values come from
+previous days only.
+
+| Group | Features | What it tells the model |
+|---|---|---|
+| anom | typical value now, now − typical, its mean over 3 h, neighbours' deviation, typical change to the target | how unusual the road is right now |
+| city | mean deviation of the whole city now and 1 h ago, of the ~2 km area | a bad day for the city / district |
+| jamfreq | share of orange+ / red at this half-hour on previous days, spread of the score | how often this place jams at this time |
+| trend | change over 1.5 h, mean / max over 6 h | the longer trend |
+| dow | the same weekday 1–3 weeks ago | weekly rhythm |
+
+| Variant | MAE 30 min | MAE 2 h | MAE 6 h | Jam AP 30 min / 2 h | Red F1 on the map 30 min / 2 h |
+|---|---|---|---|---|---|
+| "as now" (naive) | 0.341 | 0.446 | 0.561 | — | 0.379 / 0.274 |
+| current features, red from the jam classifier | 0.2915 | 0.3252 | 0.3539 | 0.582 / 0.525 | 0.446 / 0.422 |
+| current features + **red classifier** | 0.2915 | 0.3252 | 0.3539 | 0.582 / 0.525 | 0.482 / 0.451 |
+| + anom | 0.2892 | 0.3225 | 0.3538 | 0.588 / 0.530 | 0.488 / 0.454 |
+| + city | 0.2913 | 0.3265 | 0.3574 | 0.584 / 0.524 | 0.483 / 0.452 |
+| + jamfreq | 0.2904 | 0.3223 | **0.3410** | 0.587 / 0.533 | 0.486 / 0.457 |
+| + trend | 0.2913 | 0.3254 | — | 0.583 / 0.525 | 0.485 / 0.453 |
+| + dow | 0.2913 | 0.3271 | — | 0.585 / 0.529 | 0.484 / 0.453 |
+| + all five | 0.2890 | 0.3206 | 0.3541 | 0.595 / 0.536 | 0.492 / 0.462 |
+| **+ all but dow** (served, 30 min – 2 h) | **0.2895** | **0.3193** | — | 0.593 / 0.535 | **0.490 / 0.459** |
+| same, 12 M training rows | 0.2881 | 0.3192 | — | 0.597 / 0.537 | 0.494 / 0.460 |
+| same, 12 M rows, depth 10 | 0.2872 | 0.3170 | — | 0.596 / 0.539 | 0.494 / 0.463 |
+
+- **The red classifier is the largest single gain.** Red F1 on the map rises 0.446 → 0.482 at
+  30 min and 0.422 → 0.451 at 2 h with no other change. Training now fits it next to the jam
+  classifier (`xgb_red_h*.json`). The red steps ("raise to red", "red now stays red") take whichever
+  classifier finds red better on validation.
+- **Features, 30 min – 2 h:** the groups add up. All but dow give −0.7% MAE at 30 min and −1.8% at
+  2 h. Jam average precision rises +0.012 / +0.011.
+- **dow is left out.** It gives no gain at 30 min and is worse at 2 h. Every live forecast would also
+  need 3 weeks of history instead of 8 days.
+- **"Today" models (3–10 h) take only jamfreq.** At 6 h it cuts MAE by 3.6% (0.3539 → 0.3410).
+  With all groups the model stops after 28 trees and is no better: hours ahead, "how unusual it is
+  right now" mostly adds noise.
+- **More rows / deeper trees are not taken.** 12 M rows and depth 10 give another 0.3–0.7% MAE, but
+  nightly training takes 3–6× longer. Training stays at 4 M rows, depth 8.
+
+**"Today" models judged per day type.** One Sunday in the test days used to switch the model off for
+the whole week (live: lost on Sunday 06.12, won by 8–17% on Monday 07.12). Training now compares
+map and 3-week forecast separately for weekdays and for weekends / holidays. `predict_v2` serves a
+horizon only for the day type of the target where it passed the rule. With the features before this
+round, on the 05–09.12 test, it still did not pass at 4 h and 8 h on either day type, for
+example at 4 h on weekdays: MAE 0.403 vs 0.390, jam F1 0.529 vs 0.519.
+
 ### 6. 3-week forecast ("typical week")
 
 A nightly check runs on a 10% sample of segments, comparing hourly forecasts with reality.
@@ -274,6 +332,8 @@ A spatio-temporal GNN on the road graph, trained on a shared A100 with a 6 GB me
 | without weather | 0.2913 | 0.3165 | weather kept: no effect yet (15 days, little rain or snow) |
 | GNN + XGBoost average (GNN split, section 8) | 0.329 vs GNN 0.327 | 0.361 vs 0.361 | not used: no gain over the GNN |
 | keep red at 30 min, 1 h, 2 h (section 3) | — | — | off: not confirmed on the test |
+| same weekday 1–3 weeks ago (section 5b, its own split) | 0.2913 vs 0.2915 | 0.3271 vs 0.3252 | dropped: no gain, needs 3 weeks of history live |
+| 12 M training rows, depth 10 (section 5b) | 0.2872 vs 0.2895 | 0.3170 vs 0.3193 | not taken: 3–6× longer nightly training |
 
 ### 10. Where the model is still weak
 
@@ -382,6 +442,8 @@ every 30 min (collector)                                      daily / on demand
 | Recent history | current score, lags 30–90 min, change, mean / std / max over 3 h |
 | Same time before | a day ago, a week ago, causal mean for this half-hour and day type |
 | Neighbours | mean / max of adjacent segments (sharing a node) now and 30 min ago |
+| How unusual now (09.12) | now − typical for this half-hour, over 3 h, at the neighbours, in the ~2 km area and the whole city; typical change to the target time; 1.5 h change, 6 h mean / max (short-term models only) |
+| How often it jams here (09.12) | share of orange+ / red at the target half-hour on previous days, spread of the score (both model sets) |
 | Calendar | time of day (sin / cos), weekday, weekend, horizon; public holiday, school break, event (calendar CSV) |
 | Road | class, direction, one-way, lanes, length, location |
 | Weather | temperature, precipitation, snowfall (last hour, 6 h, 24 h) |
@@ -459,6 +521,7 @@ scripts/v2/            V2 (current)
   monitoring.py          daily live quality of the served forecast + Telegram alert
   calendar_kz.py         holidays of Kazakhstan + calendar CSV (school breaks, events)
   gnn_v2.py              experiment: graph neural network vs XGBoost on the same test rows
+  exp_accuracy.py        experiment: candidate features and the red classifier on one split (section 5b)
   recommend_v2.py        SHAP-based street recommendations
   api.py, web/index.html FastAPI + MapLibre dashboard
   test_v2.py             offline / DB tests
