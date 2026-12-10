@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from features_v2 import (FEATURES, FREE, SLOT_HIST_DAYS, TARGET_ABSOLUTE, TARGET_PROFILE, TARGET_RESIDUAL, Panel, _adjacency,
+from features_v2 import (ALL_EXTRA, FEATURES, FREE, SLOT_HIST_DAYS, TARGET_ABSOLUTE, TARGET_PROFILE, TARGET_RESIDUAL, Panel, _adjacency,
                          _slot_hist, build_rows, color_level, extend, jam_lift, model_score, naive_forecast)
 from train_v2 import run
 
@@ -66,8 +66,12 @@ def test_no_leakage():
             S2[:, t + 1:] = rng.uniform(1.5, 9.5, S2[:, t + 1:].shape)   # rewrite the future
             p2 = Panel(S2, p.units, p.slots, p.weather, p.adj)
             b = build_rows(p2, h, [t], with_target=False, hist=_slot_hist(S2, p.slots))
-            pd.testing.assert_frame_equal(a[FEATURES], b[FEATURES])
-    print("ok: features use only data up to the origin slot (h=1,2,4 and 6 h, 10 h)")
+            pd.testing.assert_frame_equal(a[FEATURES + ALL_EXTRA], b[FEATURES + ALL_EXTRA])
+    from features_v2 import features_for
+    assert features_for([1, 2, 3, 4]) == FEATURES and "dev_now" in FEATURES
+    day = features_for([6, 8, 20])
+    assert "slot_jam_share" in day and "dev_now" not in day and set(day) <= set(FEATURES + ALL_EXTRA)
+    print("ok: features (incl. the candidate extras) use only data up to the origin slot (h=1,2,4 and 6 h, 10 h)")
 
 
 def test_serving_matches_training():
@@ -81,12 +85,20 @@ def test_serving_matches_training():
         now = Panel(p.S[:, :t + 1], p.units, p.slots[:t + 1], p.weather.iloc[:t + 1], p.adj)
         live = extend(now, 20 if h > 4 else 4)           # what predict_v2 does: max horizon of the model set
         got = build_rows(live, h, [t], with_target=False, hist=_slot_hist(live.S, live.slots))
-        pd.testing.assert_frame_equal(ref[FEATURES].reset_index(drop=True), got[FEATURES].reset_index(drop=True))
+        cols = FEATURES + ALL_EXTRA
+        pd.testing.assert_frame_equal(ref[cols].reset_index(drop=True), got[cols].reset_index(drop=True))
         assert got["slot_hist_mean"].notna().mean() > 0.5
+        # predict_v2 loads only the last HISTORY_DAYS: every feature the model uses must come out the same
+        from predict_v2 import HISTORY_DAYS
+        s0 = t + 1 - HISTORY_DAYS * 48
+        short = extend(Panel(p.S[:, s0:t + 1], p.units, p.slots[s0:t + 1], p.weather.iloc[s0:t + 1].reset_index(drop=True),
+                             p.adj), 20 if h > 4 else 4)
+        got2 = build_rows(short, h, [t - s0], with_target=False)
+        pd.testing.assert_frame_equal(ref[FEATURES].reset_index(drop=True), got2[FEATURES].reset_index(drop=True))
         # the window bounds slot history: at most 5 weekdays / 2 weekend days in 7 days
         assert got["slot_hist_n"].max() <= 5
     assert SLOT_HIST_DAYS == 7
-    print("ok: live-forecast features == training features (h=1,2,4 and 6 h, 10 h)")
+    print("ok: live-forecast features == training features (h=1,2,4 and 6 h, 10 h; also from HISTORY_DAYS only)")
 
 
 def test_serving_choice():
@@ -121,6 +133,20 @@ def test_serving_choice():
                         (10, (0.380, 0.388, 0.35, 0.34), False)):
         day["horizons"][str(h)] = {"regression": {**mp(0.36, 0.6, 0.38), **jf(*args)}, "classification": None}
         assert choose(day, h) == (ok, False), h
+    # judged per day type of the target when the report has it: wins on weekdays, loses on weekends
+    both = jf(0.400, 0.388, 0.45, 0.40)["long_forecast"]           # overall: loses
+    both["by_day_type"] = {
+        "weekday": {"mae": 0.40, "mae_map_same_rows": 0.37, "jam_f1": 0.40, "jam_f1_map_same_rows": 0.50, "n": 5000},
+        "weekend": {"mae": 0.30, "mae_map_same_rows": 0.36, "jam_f1": 0.30, "jam_f1_map_same_rows": 0.31, "n": 5000}}
+    day["horizons"]["22"] = {"regression": {**mp(0.36, 0.6, 0.38), "long_forecast": both}, "classification": None}
+    assert choose(day, 22, "weekday") == (True, False)
+    assert choose(day, 22, "weekend") == (False, False)
+    assert choose(day, 22) == (False, False)                       # no day type: the overall numbers
+    from features_v2 import day_type
+    assert day_type(pd.Timestamp("2026-12-07 03:00", tz="UTC")) == "weekday"   # Monday 08:00 Almaty
+    assert day_type(pd.Timestamp("2026-12-06 20:00", tz="UTC")) == "weekday"   # = Monday 01:00 Almaty
+    assert day_type(pd.Timestamp("2026-12-06 18:00", tz="UTC")) == "weekend"   # Sunday 23:00 Almaty
+    assert day_type(pd.Timestamp("2026-12-16 06:00", tz="UTC")) == "weekend"   # Independence Day, a Wednesday
     print("ok: model served only where it beats the naive forecast (beyond 2 h: what the map shows otherwise)")
 
 
@@ -620,7 +646,36 @@ def test_sticky_city():
     print("ok: sticky city — previous setup loses to naive on MAE (as on the server), new one wins")
 
 
+def test_red_source_serving():
+    """Red steps may take the red classifier (xgb_red_h*.json); without that file they are skipped,
+    and the jam classifier's own steps stay as they are."""
+    import json
+    from predict_v2 import serve_scores, uses_red
+    X = pd.DataFrame({"cur": [7.0, 2.0, 3.0], "slot_hist_mean": [7.0, 2.0, 3.0]})
+    reg = _FakeReg(-2.0, {"target": TARGET_RESIDUAL})                     # -> [5.0, 1.5, 1.5]
+    ts = pd.Timestamp("2026-12-02 03:00", tz="UTC")                       # 08:00 Wed, no peak hours -> offpeak
+    jl = {"jam_lift": json.dumps({"peak_hours": [], "peak": None,
+                                  "offpeak": {"threshold": 0.35, "level": 6.5, "source": "red"},
+                                  "orange_threshold": None, "keep_red_p": None})}
+    cls, red = _FakeCls([0.1, 0.1, 0.1], jl), _FakeCls([0.6, 0.4, 0.1], {})
+    assert uses_red(cls) and not uses_red(_FakeCls([0.1] * 3, {}))
+    s, p, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, reg, cls, target_ts=ts, red=red)
+    np.testing.assert_allclose(s, [6.5, 6.5, FREE])                       # lifted by p_red, not p_jam
+    np.testing.assert_allclose(p, [0.1, 0.1, 0.1])                        # p_congested stays the jam one
+    assert info["jam_lift"]["source"] == "red"
+    s, _, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, reg, cls, target_ts=ts)   # file missing
+    np.testing.assert_allclose(s, [5.0, FREE, FREE])
+    assert info["jam_lift"] is None
+    kr = {"jam_lift": json.dumps({"peak_hours": [], "peak": None, "offpeak": None, "orange_threshold": None,
+                                  "keep_red_p": 0.5, "keep_red_source": "red"})}
+    s, _, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, reg, _FakeCls([0.1] * 3, kr), target_ts=ts, red=red)
+    np.testing.assert_allclose(s, [6.5, FREE, FREE])                      # red now + p_red 0.6 >= 0.5
+    assert info["keep_red_source"] == "red"
+    print("ok: red steps from the red classifier when trained for them; skipped without its file")
+
+
 if __name__ == "__main__" and "--db" not in __import__("sys").argv:
+    test_red_source_serving()
     test_no_leakage()
     test_serving_matches_training()
     test_serving_choice()
