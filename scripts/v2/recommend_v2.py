@@ -182,7 +182,8 @@ def main():
             stot = sum(struct.values()) or 1.0
             st = {k: v / stot for k, v in struct.items()}
             typ = classify(st)
-            top_f = m.drop(GROUPS["history"] + GROUPS["location"]).idxmax()
+            # groups list candidate features the model may not use (e.g. dow_hist_mean): ignore missing ones
+            top_f = m.drop(GROUPS["history"] + GROUPS["location"], errors="ignore").idxmax()
             rec.update({"type": typ, "icon": TYPES[typ][0], "title": TYPES[typ][1], "description": TYPES[typ][2],
                         "shap_breakdown": {k: round(v / tot, 3) for k, v in full.items()},
                         "structural_breakdown": {k: round(v, 3) for k, v in st.items()},
