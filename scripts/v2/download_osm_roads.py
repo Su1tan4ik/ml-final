@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import shutil
 import time
 import urllib.parse
 import urllib.request
@@ -21,11 +22,12 @@ from pathlib import Path
 
 from common import ROOT
 
-BBOX = (43.17, 76.82, 43.38, 77.07)   # = ALMATY_BOUNDS in scraper/config.py (lat_min, lon_min, lat_max, lon_max)
+from city import BBOX, CITY            # (lat_min, lon_min, lat_max, lon_max) of env CITY (Almaty by default)
 HIGHWAY = ("motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|"
            "motorway_link|trunk_link|primary_link|secondary_link|tertiary_link|road")
 ENDPOINTS = ["https://overpass-api.de/api/interpreter",
-             "https://overpass.kumi.systems/api/interpreter"]
+             "https://overpass.kumi.systems/api/interpreter",
+             "https://overpass.private.coffee/api/interpreter"]   # third mirror: the first two 502'd for Astana
 
 
 def hav(a, b):
@@ -53,7 +55,7 @@ def fetch(bbox):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", type=Path, default=ROOT / "data" / "osm" / "almaty_roads_new.geojson")
+    ap.add_argument("--out", type=Path, default=ROOT / "data" / "osm" / f"{CITY}_roads_new.geojson")
     ap.add_argument("--split", type=int, default=2, help="NxN quadrants")
     ap.add_argument("--bbox", type=float, nargs=4, default=BBOX, metavar=("S", "W", "N", "E"))
     a = ap.parse_args()
@@ -63,7 +65,15 @@ def main():
         for j in range(a.split):
             q = (s + (n - s) * i / a.split, w + (e - w) * j / a.split,
                  s + (n - s) * (i + 1) / a.split, w + (e - w) * (j + 1) / a.split)
-            els = fetch(q)
+            # each quadrant is kept until the whole download succeeds: when Overpass keeps refusing one,
+            # a re-run fetches only the missing ones
+            cache = a.out.parent / ".overpass_cache" / ("_".join(f"{v:.4f}" for v in q) + ".json")
+            if cache.exists():
+                els = json.load(open(cache))
+            else:
+                els = fetch(q)
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                json.dump(els, open(cache, "w"))
             for el in els:
                 if el.get("type") == "way" and "geometry" in el:
                     ways[el["id"]] = el
@@ -81,6 +91,7 @@ def main():
                                      "nodes": el["nodes"]}})
     a.out.parent.mkdir(parents=True, exist_ok=True)
     json.dump({"type": "FeatureCollection", "features": feats}, open(a.out, "w"))
+    shutil.rmtree(a.out.parent / ".overpass_cache", ignore_errors=True)
     print(f"saved {len(feats)} ways, {sum(f['properties']['length_m'] for f in feats) / 1000:.0f} km -> {a.out}")
 
 

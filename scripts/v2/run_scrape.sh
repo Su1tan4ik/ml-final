@@ -22,6 +22,9 @@ LOCK="$M/.train.lock"   # directory lock (mkdir is atomic; flock is missing on m
   echo "$OUT"
   echo "scrape exit $RC"
   "$PY" notify.py "$RC" "$(echo "$OUT" | tail -n 3)"   # Telegram on failure / recovery (no-op without TG_*)
+  # a city that is only gathering data (COLLECT_ONLY=1, e.g. Astana until it has 1-2 weeks): no models,
+  # forecasts, unusual jams or closures (that Telegram channel is Almaty's) — the scrape above is all
+  [ -n "$COLLECT_ONLY" ] && exit 0
 
   # retrain: no model yet -> now; < 7 days of data -> every 2 h; otherwise daily ~03:00 Almaty (UTC+5).
   # Runs in the BACKGROUND so a long training never delays the next scrape slot; the lock

@@ -1,0 +1,38 @@
+# Collector for an additional city (Astana first), next to the Almaty stack on the same server.
+# Same code and image recipe; what differs per city comes from env CITY (scripts/v2/city.py), the
+# city's own data folder (OSM roads, graph, tile list, pixel map, logs) and its own database
+# traffic_<city> inside the Almaty Postgres (container traffic_db), reached over that stack's network.
+# The Almaty services are not touched. Run from the city's folder (a copy of the repo, e.g. ~/astana-traffic):
+#
+#   docker compose --project-directory . -f deploy/city-collector.yml -p astana up -d --build
+#
+# .env there: PG_USER, PG_PASSWORD (same as Almaty's), APP_UID, APP_GID; optional OWM_API_KEY.
+# COLLECT_ONLY=1: scrape + weather only (no models / forecasts / closures) until the city has data.
+services:
+  collector:
+    build: { context: ., dockerfile: deploy/v2.Dockerfile }
+    image: ${CITY:-astana}-traffic-v2
+    container_name: ${CITY:-astana}_collector
+    restart: unless-stopped
+    init: true
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"   # = owner of ./data on the host
+    environment:
+      CITY: ${CITY:-astana}
+      COLLECT_ONLY: ${COLLECT_ONLY:-1}
+      SCRAPE_AT_MIN: ${SCRAPE_AT_MIN:-8}        # Almaty scrapes at :02 / :32 (~2.5 min); this city at :08 / :38
+      PG_HOST: traffic_db
+      PG_PORT: "5432"
+      PG_DB: traffic_${CITY:-astana}
+      PG_USER: ${PG_USER:-traffic}
+      PG_PASSWORD: ${PG_PASSWORD:-traffic_dev_only}
+      OWM_API_KEY: ${OWM_API_KEY:-}
+    volumes:
+      - ./data:/app/data
+      - ./models_v2:/app/models_v2
+    command: ["bash", "scrape_loop.sh"]
+    networks: [almaty]
+
+networks:
+  almaty:
+    external: true
+    name: almaty-traffic_default
