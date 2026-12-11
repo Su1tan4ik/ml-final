@@ -20,7 +20,9 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-LAT, LON = 43.25, 76.92          # Almaty centre
+from city import CENTRE
+
+LAT, LON = CENTRE                  # city centre (city.py; Almaty by default)
 OPEN_METEO = "https://api.open-meteo.com/v1/forecast"
 OWM_URL = "https://api.openweathermap.org/data/2.5/weather"
 HOURLY = ["temperature_2m", "precipitation", "snowfall", "relative_humidity_2m", "wind_speed_10m",
