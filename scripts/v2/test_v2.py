@@ -674,7 +674,29 @@ def test_red_source_serving():
     print("ok: red steps from the red classifier when trained for them; skipped without its file")
 
 
+
+def test_city_param():
+    """?city= picks that city's database for the whole request (sync endpoints run in worker
+    threads); the default city keeps PG_DB; an unknown city is a 400 and nothing leaks after."""
+    from fastapi.testclient import TestClient
+    import api
+    import db
+
+    @api.app.get("/api/_test_city")
+    def _tc():
+        return {"city": db.current_city(), "db": db.db_name()}
+    c = TestClient(api.app)
+    assert c.get("/api/_test_city").json() == {"city": "almaty", "db": os.getenv("PG_DB", "traffic")}
+    assert c.get("/api/_test_city?city=astana").json() == {"city": "astana", "db": "traffic_astana"}
+    assert c.get("/api/_test_city?city=almaty").json()["db"] == os.getenv("PG_DB", "traffic")
+    r = c.get("/api/_test_city?city=paris")
+    assert r.status_code == 400 and "astana" in r.json()["detail"]
+    assert db.current_city() == "almaty"
+    print("ok: ?city= -> that city's database per request; unknown city 400")
+
+
 if __name__ == "__main__" and "--db" not in __import__("sys").argv:
+    test_city_param()
     test_red_source_serving()
     test_no_leakage()
     test_serving_matches_training()

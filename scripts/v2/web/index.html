@@ -2,7 +2,7 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<title>Almaty Traffic V2</title>
+<title>City Traffic V2</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet">
 <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
@@ -18,6 +18,7 @@
   header { height: 48px; display: flex; align-items: center; gap: 4px; padding: 0 14px; border-bottom: 1px solid var(--line);
            background: #15171c; overflow-x: auto; }
   header h1 { font-size: 15px; margin: 0 16px 0 0; white-space: nowrap; }
+  header h1 select { font-size: 14px; font-weight: 600; padding: 2px 6px; margin: 0 2px; }
   header button.tab { background: none; border: 0; color: var(--muted); padding: 8px 12px; border-radius: 8px; cursor: pointer;
                       font-size: 14px; white-space: nowrap; }
   header button.tab.on { color: var(--text); background: #252a33; }
@@ -79,7 +80,7 @@
 </head>
 <body>
 <header>
-  <h1>Пробки Алматы · V2</h1>
+  <h1>Пробки <select id="city" title="город"><option value="almaty">Алматы</option><option value="astana">Астана</option></select> · V2</h1>
   <button class="tab on" data-tab="map">Карта</button>
   <button class="tab" data-tab="dash">Дашборд</button>
   <button class="tab" data-tab="fc">Прогноз</button>
@@ -97,10 +98,11 @@
 <section id="tab-map" class="on">
   <div id="map"></div>
   <div class="panel">
+    <div class="note" id="city-note" style="display:none;margin:0 0 6px"></div>
     <div class="muted" id="slot">загрузка…</div>
-    <div style="margin-top:6px">Показать: <select id="h"><option value="0">сейчас</option></select></div>
+    <div style="margin-top:6px" id="h-row">Показать: <select id="h"><option value="0">сейчас</option></select></div>
     <div style="margin-top:6px">или на дату: <input type="datetime-local" id="at" step="3600"> <button id="at-clear" title="вернуться к «сейчас»">×</button></div>
-    <div class="muted" style="font-size:12px;margin-top:2px">будущее: до 10 ч — наша модель (от того, что на дорогах сейчас), дальше — прогноз на 3 недели (типичная неделя); прошлое — что было</div>
+    <div class="muted" style="font-size:12px;margin-top:2px" id="at-hint">будущее: до 10 ч — наша модель (от того, что на дорогах сейчас), дальше — прогноз на 3 недели (типичная неделя); прошлое — что было</div>
     <div id="cmp-row" style="margin-top:6px;display:none">
       для прошедшего часа: <select id="at-src">
         <option value="obs">факт — что показывал Яндекс</option>
@@ -318,7 +320,12 @@
 <script>
 // ---------------------------------------------------------------- helpers
 const $ = id => document.getElementById(id);
-const api = async (p) => { const r = await fetch(p); if (!r.ok) throw new Error(`${p}: ${r.status}`); return r.json(); };
+// city of the page: ?city=astana (Almaty by default); every API call carries it, the server opens that city's database
+const CITY_CENTRE = { almaty: [76.93, 43.25], astana: [71.43, 51.13] };     // lon, lat (= scripts/v2/city.py)
+const CITY = (q => q in CITY_CENTRE ? q : 'almaty')(new URLSearchParams(location.search).get('city') || 'almaty');
+let CITY_INFO = null;                                                      // from /api/cities
+const withCity = p => p + (p.includes('?') ? '&' : '?') + 'city=' + CITY;
+const api = async (p) => { const r = await fetch(withCity(p)); if (!r.ok) throw new Error(`${p}: ${r.status}`); return r.json(); };
 const fmt = (x, d = 2) => x == null ? '—' : Number(x).toLocaleString('ru-RU', { maximumFractionDigits: d, minimumFractionDigits: d });
 const int = x => x == null ? '—' : Number(x).toLocaleString('ru-RU');
 const local = ts => new Date(ts).toLocaleString('ru-RU', { timeZone: 'Asia/Almaty', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
@@ -337,7 +344,9 @@ function chart(id, cfg) { if (charts[id]) charts[id].destroy(); charts[id] = new
 const dataNote = (slots, what) => {
   const days = slots / 48;
   if (days >= 7) return '';
-  return `<div class="note">ℹ️ Сбор по дорогам идёт с 17.11.2026: сейчас <b>${slots} срезов (≈${fmt(slots / 2, 1)} ч)</b>.
+  const since = CITY_INFO && CITY_INFO.since ? new Date(CITY_INFO.since).toLocaleDateString('ru-RU', { timeZone: 'Asia/Almaty' })
+    : CITY === 'almaty' ? '17.11.2026' : null;
+  return `<div class="note">ℹ️ Сбор по дорогам идёт${since ? ' с ' + since : ''}: сейчас <b>${slots} срезов (≈${fmt(slots / 2, 1)} ч)</b>.
     ${what} Результаты предварительные и будут меняться по мере накопления данных (цель — 7+ дней:
     будни, выходные, утренний и вечерний час пик).</div>`;
 };
@@ -356,7 +365,7 @@ document.querySelectorAll('header .tab').forEach(b => b.onclick = () => show(b.d
 
 // ---------------------------------------------------------------- MAP
 const map = new maplibregl.Map({
-  container: 'map', center: [76.93, 43.25], zoom: 13,
+  container: 'map', center: CITY_CENTRE[CITY], zoom: 13,
   style: { version: 8,
     sources: {
       base: { type: 'raster', tileSize: 256, maxzoom: 16, attribution: 'Tiles © Esri',
@@ -420,7 +429,7 @@ map.on('load', async () => {
   $('h').onchange = () => { $('at').value = ''; loadTraffic(); if (pts.length === 2) drawRoute(); };
   const now = new Date();
   $('at').min = toLocalInput(new Date(now.getTime() - 14 * 86400000));
-  $('at').max = toLocalInput(new Date(now.getTime() + 21 * 86400000));
+  $('at').max = toLocalInput(new Date(now.getTime() + (CITY_INFO && !CITY_INFO.forecast ? 0 : 21 * 86400000)));
   $('at').onchange = () => { loadTraffic(); if (pts.length === 2) drawRoute(); };
   $('at-src').onchange = () => loadTraffic();
   $('at-err').onchange = applyColors;
@@ -556,7 +565,7 @@ async function drawRoute() {
   const [a, b] = pts;
   $('route-info').textContent = 'считаю…';
   const at = AT();
-  const r = await fetch(`/api/route?a_lat=${a.lat}&a_lon=${a.lng}&b_lat=${b.lat}&b_lon=${b.lng}` + (at ? `&at=${at.toISOString()}` : `&h=${H()}`));
+  const r = await fetch(withCity(`/api/route?a_lat=${a.lat}&a_lon=${a.lng}&b_lat=${b.lat}&b_lon=${b.lng}` + (at ? `&at=${at.toISOString()}` : `&h=${H()}`)));
   if (!r.ok) { $('route-info').textContent = 'маршрут не найден'; return; }
   const d = await r.json();
   map.getSource('routes').setData({ type: 'FeatureCollection', features:
@@ -826,7 +835,7 @@ async function doCompare() {
 $('gis-save').onclick = async () => {
   const street = $('cmp-street').value.trim(), at = fromLocalInput($('cmp-at').value);
   if (!street || !at || gisLevel == null) { $('gis-msg').textContent = 'выберите улицу, час и цвет'; return; }
-  const r = await fetch('/api/manual_checks', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+  const r = await fetch(withCity('/api/manual_checks'), { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ street, at: at.toISOString(), gis_level: gisLevel, note: $('gis-note').value || null }) });
   $('gis-msg').textContent = r.ok ? 'сохранено' : 'ошибка: ' + r.status;
   if (r.ok) { $('gis-note').value = ''; loadManual(); }
@@ -842,7 +851,7 @@ async function loadManual() {
     <td>${r.long ? `${lvl(r.long.level)} ${fmt(r.long.score)} <span class="muted">за ${fmt(r.long.days_ahead, 1)} дн.</span>` : '—'}</td>
     <td>${esc(r.note)}</td><td><a onclick="delManual(${r.id})">удалить</a></td></tr>`).join('');
 }
-async function delManual(id) { await fetch(`/api/manual_checks/${id}`, { method: 'DELETE' }); loadManual(); }
+async function delManual(id) { await fetch(withCity(`/api/manual_checks/${id}`), { method: 'DELETE' }); loadManual(); }
 
 // ---------------------------------------------------------------- CLOSURES
 const dRu = d => d ? new Date(d + 'T00:00:00').toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' }) : '?';
@@ -863,7 +872,7 @@ async function loadClosures() {
   $('cl').innerHTML = d.items.length ? closureTable(d.items) : '<span class="muted">Перекрытий не найдено.</span>';
 }
 async function setClosure(id, status) {
-  await fetch(`/api/closures/${id}/status?status=${status}`, { method: 'POST' });
+  await fetch(withCity(`/api/closures/${id}/status?status=${status}`), { method: 'POST' });
   loadClosures();
   if (pts.length === 2) drawRoute();
 }
@@ -962,6 +971,34 @@ async function loadColl() {
     <td class="n">${int(r.tiles_empty)}</td><td class="n">${int(r.tiles_err)}</td><td class="n">${int(r.rows_written)}</td>
     <td class="n">${+r.seconds > 0 ? r.seconds : '—'}</td><td class="muted">${esc(r.note || '')}</td></tr>`).join('');
 }
+
+// ---------------------------------------------------------------- city
+// tabs that need models / forecasts / the Almaty closures channel: hidden for a city that is only collecting
+const FORECAST_TABS = ['fc', 'check', 'closures', 'models', 'recs'];
+$('city').value = CITY;
+$('city').onchange = e => {
+  const u = new URL(location.href);
+  if (e.target.value === 'almaty') u.searchParams.delete('city'); else u.searchParams.set('city', e.target.value);
+  location.href = u.toString();
+};
+api('/api/cities').then(list => {
+  const sel = $('city');
+  sel.innerHTML = '';
+  list.forEach(c => sel.add(new Option(c.name + (c.forecast ? '' : ' · сбор'), c.id)));
+  sel.value = CITY;
+  CITY_INFO = list.find(c => c.id === CITY) || null;
+  if (!CITY_INFO || CITY_INFO.forecast) return;
+  FORECAST_TABS.forEach(t => { const b = document.querySelector(`header .tab[data-tab="${t}"]`); if (b) b.style.display = 'none'; });
+  if (FORECAST_TABS.includes((location.hash || '#map').slice(1))) show('map');
+  ['h-row', 'at-hint'].forEach(id => $(id).style.display = 'none');
+  ['show-cl', 'show-inc'].forEach(id => $(id).parentElement.style.display = 'none');
+  $('at').max = toLocalInput(new Date());
+  const since = new Date(CITY_INFO.since).toLocaleDateString('ru-RU', { timeZone: 'Asia/Almaty' });
+  $('city-note').innerHTML = `ℹ️ <b>${esc(CITY_INFO.name)}</b>: идёт сбор данных с ${since} — ${int(CITY_INFO.slots)} срезов
+    (≈${fmt(CITY_INFO.slots / 48, 1)} дн.). Прогнозов пока нет: модель появится после 1–2 недель данных.
+    На карте — что показывал Яндекс; прошлые часы — через «на дату».`;
+  $('city-note').style.display = '';
+}).catch(e => console.error(e));
 
 // ---------------------------------------------------------------- start
 const start = (location.hash || '#map').slice(1);

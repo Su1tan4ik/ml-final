@@ -18,6 +18,8 @@ Endpoints:
   GET /api/eval              accuracy of stored forecasts vs what happened (forecast_long.py)
   GET /api/compare?street&at one street at one hour: observed vs every forecast made for it
   GET/POST /api/manual_checks                          manual comparison with 2GIS
+  GET /api/cities            cities on the map: collection span, whether forecasts exist
+  ?city=<id>                 any endpoint: that city's database (city.CITIES; default Almaty)
 """
 from __future__ import annotations
 
@@ -31,8 +33,9 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from city import CITIES, CITY as DEFAULT_CITY
 from common import ROOT
-from db import connect
+from db import connect, current_city, reset_city, use_city
 from closures import ROUTING_MIN_CONF
 from features_v2 import GOOD_SLOT_SHARE, good_slots_sql
 
@@ -41,7 +44,35 @@ MODELS = Path(os.environ.get("MODELS_DIR", ROOT / "models_v2"))
 STATS_DAYS = 7                # dashboard aggregates use the last N days
 CONGESTED = 5.5
 LOCAL = "interval '5 hours'"  # Almaty = UTC+5 (same convention as features_v2)
-app = FastAPI(title="Almaty traffic V2")
+app = FastAPI(title="Kazakhstan city traffic V2")
+
+
+class CityMiddleware:
+    """?city=<id> on any request -> connect() opens that city's database for the whole request
+    (a context variable; FastAPI runs sync endpoints in worker threads with a copy of the context).
+    Pure ASGI, so the endpoint runs in the same context the variable was set in."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        from urllib.parse import parse_qs
+        city = (parse_qs(scope.get("query_string", b"").decode()).get("city") or [None])[0]
+        if city is not None and city not in CITIES:
+            body = json.dumps({"detail": f"unknown city {city!r}; known: {', '.join(CITIES)}"}).encode()
+            await send({"type": "http.response.start", "status": 400,
+                        "headers": [(b"content-type", b"application/json")]})
+            return await send({"type": "http.response.body", "body": body})
+        token = use_city(city)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            reset_city(token)
+
+
+app.add_middleware(CityMiddleware)
 
 
 def _slot(cur, ts: datetime | None, h: int = 0):
@@ -396,6 +427,7 @@ def _cached(key: str, fn):
     """Recompute only when a new scrape slot appears (aggregates over millions of rows)."""
     with connect() as c:
         ver = c.execute("SELECT max(ts) FROM scrape_run WHERE finished_at IS NOT NULL").fetchone()[0]
+    key = f"{current_city()}:{key}"            # every city has its own aggregates
     hit = _cache.get(key)
     if hit and hit[0] == ver:
         return hit[1]
@@ -416,6 +448,8 @@ def _q(sql, params=None):
 
 
 def _json_file(name):
+    if current_city() != DEFAULT_CITY:          # model files exist for the main city only (so far)
+        return None
     f = MODELS / name
     return json.load(open(f)) if f.exists() else None
 
@@ -507,6 +541,24 @@ def hotspots(limit: int = Query(20, le=100)):
                       FROM s LEFT JOIN n USING (name) WHERE s.len_per_slot >= 300
                       ORDER BY s.mean_score DESC LIMIT 100""")
     return _cached("hotspots", f)[:limit]
+
+
+@app.get("/api/cities")
+def cities():
+    """Cities the map can show: how long each has been collected and whether it has forecasts
+    (a city that is only collecting shows observations only). A city without a database is left out."""
+    out = []
+    for cid, c in CITIES.items():
+        try:
+            with connect(cid) as conn:
+                n, first, last = conn.execute(
+                    "SELECT count(*), min(ts), max(ts) FROM scrape_run WHERE finished_at IS NOT NULL").fetchone()
+                fc = conn.execute("SELECT EXISTS (SELECT 1 FROM forecast)").fetchone()[0]
+        except Exception:  # noqa: BLE001 — no database for this city on this server
+            continue
+        out.append({"id": cid, "name": c["name"], "centre": list(c["centre"]), "bbox": list(c["bbox"]),
+                    "slots": n, "since": first, "last": last, "forecast": bool(fc), "default": cid == DEFAULT_CITY})
+    return out
 
 
 @app.get("/api/collection")
