@@ -228,6 +228,28 @@ horizon only for the day type of the target where it passed the rule. With the f
 round, on the 05–09.12 test, it still did not pass at 4 h and 8 h on either day type, for
 example at 4 h on weekdays: MAE 0.403 vs 0.390, jam F1 0.529 vs 0.519.
 
+**After the deploy (training 10.12 22:00 UTC, test 06.12 – 10.12, 9.5 M rows against the 3-week forecast).**
+- **30 min – 2 h:** all four horizons take the red lift from the red classifier. MAE of the model:
+  0.290 / 0.306 / 0.311 / 0.316 against 0.345 / 0.404 / 0.432 / 0.455 for "as now".
+- **Today models:** with jamfreq the model alone is 0.319–0.340 against the 3-week forecast's
+  0.381.
+  - On the map, **3 h ahead now passes on both day types.** Weekdays: MAE 0.387 vs 0.393, jam F1 0.542
+    vs 0.520. Weekends: 0.322 vs 0.321, jam F1 0.410 vs 0.384.
+  - From 4 h on, the map has a similar or lower MAE on weekdays but finds fewer jams (jam F1
+    0.44–0.45 against 0.52). The rule keeps the 3-week forecast there.
+- **Live, first morning (11.12 00:00–09:30 Almaty, ~0.9 M forecasts per horizon)** against the same window
+  on 08–10.12 with the previous models:
+
+| | Previous models, 08–10.12 | New, 11.12 |
+|---|---|---|
+| Red F1, 30 min – 2 h | 0.415–0.460 | **0.496–0.511** |
+| Red found (recall) | 36–41% | **45–47%** |
+| Red drawn that was red (precision) | 48–53% | **55–57%** |
+| MAE | 0.177–0.202 | 0.179–0.192 |
+| Jam F1 | 0.58–0.61 | 0.58–0.60 |
+
+One morning is not a verdict. The nightly monitoring (section 4) adds the full days.
+
 ### 6. 3-week forecast ("typical week")
 
 A nightly check runs on a 10% sample of segments, comparing hourly forecasts with reality.
