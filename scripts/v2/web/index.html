@@ -942,8 +942,8 @@ async function loadModelCompare() {
     <div class="muted" style="font-size:13px;margin-bottom:8px">Обе модели прогнозируют одни и те же участки на одни и те же моменты:
       с ${local(c.test_from)} по ${local(c.test_to)} — время, на котором своя модель не обучалась (модель ${esc(src)} не видела
       этот город вообще). Сравнивается то, что показала бы карта. «Кто лучше» — только если 95% интервал разницы (бутстреп по
-      моментам прогноза) не задевает 0. Своя модель обучена ${local(c.models.own.trained_at)} на ${int(c.models.own.slots_with_data)}
-      срезах; пока у неё мало данных, сравнение предварительное.</div>
+      моментам прогноза) не задевает 0. Своя модель обучена ${local(c.models.own.trained_at)}: ${int(c.models.own.slots_with_data)} срезов,
+      обучение — до ${local(c.models.own.test_from)}, дальше её тест; пока данных мало, сравнение предварительное.</div>
     <table><tr><th>Горизонт</th><th class="n">MAE: перенос</th><th class="n">MAE: своя</th><th class="n">MAE «как сейчас»</th>
       <th class="n">разница своя − перенос (95%)</th><th class="n">F1 пробок: перенос / своя</th><th class="n">F1 красных: перенос / своя</th>
       <th>Кто лучше</th><th class="n">строк</th></tr>` +
