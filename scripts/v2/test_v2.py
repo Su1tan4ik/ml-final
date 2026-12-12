@@ -709,6 +709,54 @@ def test_transfer():
     print("ok: transferred models checked on another city's data; the folder predict_v2 serves")
 
 
+def test_compare_models():
+    """compare_models: the transferred and the own model scored on the same rows (the own model's test
+    period, its segments); paired interval of the difference; the own one is default only if it wins
+    everywhere. A model's schema goes into the connection's search_path."""
+    import json
+    import compare_models
+    import db
+    src_p, city_p = synthetic_panel(seed=0), synthetic_panel(n_units=300, seed=5)
+    with tempfile.TemporaryDirectory() as d_a, tempfile.TemporaryDirectory() as d_b:
+        a_dir, b_dir = Path(d_a), Path(d_b)
+        run(src_p, [1, 2], out=a_dir)                      # "another city's" models
+        rep_b = run(city_p, [1, 2], out=b_dir)              # the city's own
+        a, b = compare_models.model_set(a_dir), compare_models.model_set(b_dir)
+        split = int(np.searchsorted(city_p.slots, pd.Timestamp(rep_b["data"]["test_from"])))
+        au = pd.read_csv(b_dir / "active_units.csv")
+        active = au["active"].values.astype(bool)
+        hs = compare_models.compare(city_p, active, split, a, b)
+        assert set(hs) == {"1", "2"}
+        for h, r in hs.items():
+            assert r["winner"] in ("own", "transfer", "tie")
+            lo, hi = r["diff"]["ci95"]
+            assert lo <= r["diff"]["b_minus_a"] <= hi
+            assert r["winner"] == ("own" if hi < 0 else "transfer" if lo > 0 else "tie")
+            # the own model on its own test rows = its training report's numbers (same rows, same model)
+            assert abs(r["own"]["model_mae"] - rep_b["horizons"][h]["regression"]["xgboost"]["mae"]) < 1e-3, h
+        # identical models -> difference exactly 0, a tie
+        same = compare_models.paired_ci(np.repeat(np.arange(5), 4), np.ones(20), np.full(20, 2.0), np.full(20, 2.0))
+        assert same["b_minus_a"] == 0 and same["ci95"] == [0.0, 0.0]
+    seen = {}
+    real = db.psycopg.connect
+    db.psycopg.connect = lambda **kw: seen.update(kw) or kw
+    try:
+        db.connect()
+        assert "options" not in seen
+        tok = db.use_model("own")
+        db.connect()
+        assert seen["options"] == "-c search_path=own,public"
+        db.reset_model(tok)
+        try:
+            db.use_model("own; drop table x")
+            raise AssertionError("unknown model accepted")
+        except ValueError:
+            pass
+    finally:
+        db.psycopg.connect = real
+    print("ok: two models compared on the same rows (own model = its training numbers); schema via search_path")
+
+
 def test_city_param():
     """?city= picks that city's database for the whole request (sync endpoints run in worker
     threads); the default city keeps PG_DB; an unknown city is a 400 and nothing leaks after."""
@@ -723,6 +771,7 @@ def test_city_param():
     assert c.get("/api/_test_city").json() == {"city": "almaty", "db": os.getenv("PG_DB", "traffic")}
     assert c.get("/api/_test_city?city=astana").json() == {"city": "astana", "db": "traffic_astana"}
     assert c.get("/api/_test_city?city=almaty").json()["db"] == os.getenv("PG_DB", "traffic")
+    assert c.get("/api/_test_city?city=astana&model=").json()["db"] == "traffic_astana"   # "" = default model
     r = c.get("/api/_test_city?city=paris")
     assert r.status_code == 400 and "astana" in r.json()["detail"]
     assert db.current_city() == "almaty"
@@ -737,6 +786,13 @@ def test_city_param():
             assert c.get("/api/report?city=astana").json()["report"]["transfer"]["source_city"] == "almaty"
             (Path(d) / "report.json").write_text('{"half-written')
             assert c.get("/api/report?city=astana").json()["report"] is None      # mid-rewrite: no 500
+            # ?model=own: the own model's folder; the comparison lives next to the default model
+            (Path(d) / "own").mkdir()
+            json.dump({"own": True}, open(Path(d) / "own" / "report.json", "w"))
+            json.dump({"default": "transfer"}, open(Path(d) / "compare.json", "w"))
+            assert c.get("/api/report?city=astana&model=own").json()["report"] == {"own": True}
+            assert c.get("/api/model_compare?city=astana&model=own").json() == {"default": "transfer"}
+            assert c.get("/api/report?city=astana&model=x").status_code == 400
         finally:
             os.environ.pop("MODELS_DIR_ASTANA", None)
             if old is not None:
@@ -747,6 +803,7 @@ def test_city_param():
 if __name__ == "__main__" and "--db" not in __import__("sys").argv:
     test_city_param()
     test_transfer()
+    test_compare_models()
     test_red_source_serving()
     test_no_leakage()
     test_serving_matches_training()

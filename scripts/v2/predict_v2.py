@@ -16,6 +16,10 @@ the naive forecast.
 
 The "today" models write into the same `forecast` table (their own horizons only) and their rows
 are kept DAY_KEEP_HOURS: enough for the nightly check of the previous day, without tripling the table.
+
+A city's second model writes into its own schema (db.MODELS), created here on first use:
+
+    venv/bin/python scripts/v2/predict_v2.py --models models_v2/own --schema own   # -> own.forecast
 """
 from __future__ import annotations
 
@@ -31,7 +35,7 @@ import pandas as pd
 import xgboost as xgb
 
 from common import ROOT
-from db import connect
+from db import MODELS as MODEL_SCHEMAS, connect, use_model
 from features_v2 import (FREE, SHORT_HORIZONS, SLOT_HIST_DAYS, TARGET_ABSOLUTE, build_rows, slot_stats, extend, interval_bounds,
                          day_type, jam_lift, keep_red, lift_group, load_matrix, model_score, naive_forecast,
                          orange_lift)
@@ -275,7 +279,22 @@ def main(models: Path = MODELS):
           + f", {time.time() - t0:.1f}s")
 
 
+def use_schema(schema: str) -> None:
+    """Write this run's forecasts into the schema of a city's second model (own.forecast, ...): the
+    same SQL then lands there (db.use_model); the tables are created like public's on first use."""
+    if schema not in MODEL_SCHEMAS:
+        raise SystemExit(f"unknown model schema {schema!r}; known: {', '.join(MODEL_SCHEMAS)}")
+    with connect() as conn:
+        conn.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+        conn.execute(f"CREATE TABLE IF NOT EXISTS {schema}.forecast (LIKE public.forecast INCLUDING ALL)")
+    use_model(schema)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--models", type=Path, default=MODELS, help="model folder (models_v2/day = 3-10 h models)")
-    main(ap.parse_args().models)
+    ap.add_argument("--schema", help="a city's second model: write into this schema (own)")
+    a = ap.parse_args()
+    if a.schema:
+        use_schema(a.schema)
+    main(a.models)

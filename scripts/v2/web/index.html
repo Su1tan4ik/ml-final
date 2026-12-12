@@ -99,6 +99,8 @@
   <div id="map"></div>
   <div class="panel">
     <div class="note" id="city-note" style="display:none;margin:0 0 6px"></div>
+    <div id="model-row" style="display:none;margin:0 0 6px">Модель: <select id="model"></select>
+      <a id="model-cmp" style="font-size:12px;margin-left:4px">сравнить</a></div>
     <div class="muted" id="slot">загрузка…</div>
     <div style="margin-top:6px" id="h-row">Показать: <select id="h"><option value="0">сейчас</option></select></div>
     <div style="margin-top:6px">или на дату: <input type="datetime-local" id="at" step="3600"> <button id="at-clear" title="вернуться к «сейчас»">×</button></div>
@@ -242,6 +244,7 @@
   <p class="sub">XGBoost-регрессия (балл через h×30 мин) и классификатор «будет пробка» (балл ≥ 5.5) для каждого участка
     и направления. Проверка честная: разбиение по времени (последние 20% срезов — тест), активные участки и порог классификатора
     выбираются только на обучающем периоде. Сравнение с базовыми прогнозами: «как сейчас» и «типично в это время».</p>
+  <div class="card" id="m-cmp" style="display:none;margin-bottom:14px"></div>
   <div id="m-note"></div>
   <div class="grid g4" id="m-data"></div>
   <div class="card" style="margin-top:14px"><h3>Регрессия: ошибка прогноза балла (MAE, меньше — лучше)</h3>
@@ -324,8 +327,12 @@ const $ = id => document.getElementById(id);
 const CITY_CENTRE = { almaty: [76.93, 43.25], astana: [71.43, 51.13] };     // lon, lat (= scripts/v2/city.py)
 const CITY = (q => q in CITY_CENTRE ? q : 'almaty')(new URLSearchParams(location.search).get('city') || 'almaty');
 let CITY_INFO = null;                                                      // from /api/cities
-const withCity = p => p + (p.includes('?') ? '&' : '?') + 'city=' + CITY;
-const api = async (p) => { const r = await fetch(withCity(p)); if (!r.ok) throw new Error(`${p}: ${r.status}`); return r.json(); };
+// model of the page: ?model=own = the city's own model (its forecasts and report); '' = the default one.
+// Without the parameter the page takes the one compare_models.py found better (/api/cities default_model).
+const MODEL_PARAM = new URLSearchParams(location.search).get('model');
+const MODEL = MODEL_PARAM === 'own' ? 'own' : '';
+const withCity = (p, model = MODEL) => p + (p.includes('?') ? '&' : '?') + 'city=' + CITY + (model ? '&model=' + model : '');
+const api = async (p, model = MODEL) => { const r = await fetch(withCity(p, model)); if (!r.ok) throw new Error(`${p}: ${r.status}`); return r.json(); };
 const fmt = (x, d = 2) => x == null ? '—' : Number(x).toLocaleString('ru-RU', { maximumFractionDigits: d, minimumFractionDigits: d });
 const int = x => x == null ? '—' : Number(x).toLocaleString('ru-RU');
 const local = ts => new Date(ts).toLocaleString('ru-RU', { timeZone: 'Asia/Almaty', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
@@ -880,6 +887,7 @@ async function setClosure(id, status) {
 // ---------------------------------------------------------------- MODELS
 const HRU = h => hLabel(+h);   // +30 мин … +90 мин, +2 ч
 async function loadModels() {
+  loadModelCompare();
   const { report: r } = await api('/api/report');
   if (!r) { $('m-note').innerHTML = '<div class="note">Модель ещё не обучалась.</div>'; return; }
   const D = r.data, tr = r.transfer;
@@ -919,6 +927,36 @@ async function loadModels() {
   $('m-fh').textContent = HRU(h0);
   chart('ch-imp', { type: 'bar', data: { labels: imp.map(e => e[0]), datasets: [{ label: 'доля gain', data: imp.map(e => +(e[1] * 100).toFixed(1)), backgroundColor: '#3d8bff' }] },
     options: { indexAxis: 'y', maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { title: { display: true, text: '%' } } } } });
+}
+
+// The city's two models on the same forecasts (compare_models.py): which one is better, per horizon
+async function loadModelCompare() {
+  let c;
+  try { c = await api('/api/model_compare', ''); } catch (e) { $('m-cmp').style.display = 'none'; return; }
+  const src = CITY_NAMES[c.models.transfer.source_city] || c.models.transfer.source_city || 'другого города';
+  const own = `своя ${CITY_GEN[CITY] || ''}`.trim();
+  const W = { transfer: `модель ${src}`, own, tie: 'разницы нет' };
+  const hs = Object.keys(c.horizons);
+  const f = (a, b, lower) => `<td class="n ${a == null || b == null ? '' : (lower ? a < b : a > b) ? 'better' : 'worse'}">${fmt(a, 3)}</td>`;
+  $('m-cmp').innerHTML = `<h3>Сравнение моделей: ${esc(W.transfer)} (перенос) и ${esc(own)}</h3>
+    <div class="muted" style="font-size:13px;margin-bottom:8px">Обе модели прогнозируют одни и те же участки на одни и те же моменты:
+      с ${local(c.test_from)} по ${local(c.test_to)} — время, на котором своя модель не обучалась (модель ${esc(src)} не видела
+      этот город вообще). Сравнивается то, что показала бы карта. «Кто лучше» — только если 95% интервал разницы (бутстреп по
+      моментам прогноза) не задевает 0. Своя модель обучена ${local(c.models.own.trained_at)} на ${int(c.models.own.slots_with_data)}
+      срезах; пока у неё мало данных, сравнение предварительное.</div>
+    <table><tr><th>Горизонт</th><th class="n">MAE: перенос</th><th class="n">MAE: своя</th><th class="n">MAE «как сейчас»</th>
+      <th class="n">разница своя − перенос (95%)</th><th class="n">F1 пробок: перенос / своя</th><th class="n">F1 красных: перенос / своя</th>
+      <th>Кто лучше</th><th class="n">строк</th></tr>` +
+    hs.map(h => { const r = c.horizons[h], a = r.transfer.map, b = r.own.map;
+      return `<tr><td>${HRU(h)}</td>${f(a.mae, b.mae, true)}${f(b.mae, a.mae, true)}<td class="n">${fmt(r.naive_now.mae, 3)}</td>
+        <td class="n">${fmt(r.diff.b_minus_a, 3)} [${fmt(r.diff.ci95[0], 3)}; ${fmt(r.diff.ci95[1], 3)}]</td>
+        <td class="n">${fmt(a.jam_f1, 2)} / ${fmt(b.jam_f1, 2)}</td><td class="n">${fmt(a.red_f1, 2)} / ${fmt(b.red_f1, 2)}</td>
+        <td>${r.winner === 'tie' ? '<span class="muted">разницы нет</span>' : '<b>' + esc(W[r.winner]) + '</b>'}</td>
+        <td class="n">${int(r.rows)}</td></tr>`; }).join('') + `</table>
+    <div style="margin-top:8px">На карте по умолчанию: <b>${esc(c.default === 'own' ? own : W.transfer)}</b>
+      <span class="muted">(своя становится основной, только когда она лучше на всех горизонтах)</span>.
+      Ниже — подробный отчёт модели, выбранной на карте: <b>${esc(MODEL === 'own' ? own : W.transfer)}</b>.</div>`;
+  $('m-cmp').style.display = '';
 }
 
 // ---------------------------------------------------------------- RECOMMENDATIONS
@@ -1005,7 +1043,7 @@ api('/api/cities').then(list => {
   if (!CITY_INFO || CITY_INFO.default) return;
   const since = new Date(CITY_INFO.since).toLocaleDateString('ru-RU', { timeZone: 'Asia/Almaty' });
   ['show-cl', 'show-inc'].forEach(id => $(id).parentElement.style.display = 'none');   // Almaty's channel / no check yet
-  if (CITY_INFO.forecast && !CITY_INFO.long_forecast) return transferCity(since);
+  if (CITY_INFO.forecast && !CITY_INFO.long_forecast) { modelSwitch(); return transferCity(since); }
   if (CITY_INFO.forecast) return;
   hideTabs(FORECAST_TABS);
   ['h-row', 'at-hint'].forEach(id => $(id).style.display = 'none');
@@ -1016,6 +1054,24 @@ api('/api/cities').then(list => {
   $('city-note').style.display = '';
 }).catch(e => console.error(e));
 
+// Two models of the city (the transferred one and its own): a switch on the map. Without ?model= the
+// page opens on the better one (compare_models.py); choosing one puts it into the link.
+function modelSwitch() {
+  const ms = CITY_INFO.models || [];
+  if (ms.length < 2) return;
+  if (MODEL_PARAM === null && CITY_INFO.default_model === 'own') {
+    const u = new URL(location.href); u.searchParams.set('model', 'own'); location.replace(u.toString()); return;
+  }
+  const src = CITY_NAMES[CITY_INFO.model_from] || CITY_INFO.model_from;
+  const name = { '': src ? `${src} (перенос)` : 'основная', own: `своя ${CITY_GEN[CITY] || ''}`.trim() };
+  const sel = $('model');
+  ms.forEach(m => sel.add(new Option(name[m] + (m === CITY_INFO.default_model ? ' · лучше' : ''), m)));
+  sel.value = MODEL;
+  sel.onchange = e => { const u = new URL(location.href); u.searchParams.set('model', e.target.value); location.href = u.toString(); };
+  $('model-cmp').onclick = () => show('models');
+  $('model-row').style.display = '';
+}
+
 // A city with short-term forecasts only (another city's models, transfer_v2): up to 2 h ahead, the
 // past compared with what we forecast for it; how the borrowed model did on this city's data.
 async function transferCity(since) {
@@ -1025,10 +1081,12 @@ async function transferCity(since) {
   try { maxH = Math.max(...(await api('/api/horizons')).horizons); } catch (e) { /* keep 2 h */ }
   $('at').max = toLocalInput(new Date(Date.now() + 30 * 60000 * maxH));
   const src = CITY_NAMES[CITY_INFO.model_from] || CITY_INFO.model_from || 'другого города';
-  $('at-hint').textContent = `будущее: до ${hLabel(maxH).slice(1)} — модель ${src}, проверенная на данных этого города; прошлое — что было`;
+  $('at-hint').textContent = MODEL === 'own'
+    ? `будущее: до ${hLabel(maxH).slice(1)} — своя модель города, обученная на его данных; прошлое — что было`
+    : `будущее: до ${hLabel(maxH).slice(1)} — модель ${src}, проверенная на данных этого города; прошлое — что было`;
   let quality = '';
   try {
-    const { report: r, serving: sv } = await api('/api/report');
+    const { report: r, serving: sv } = await api('/api/report', '');
     const hs = Object.keys(r.horizons || {});
     const gain = h => { const g = r.horizons[h].regression; return 100 * (1 - g.xgboost.mae / g.naive_now.mae); };
     const served = h => sv && sv.horizons && sv.horizons[h] ? sv.horizons[h].score === 'xgboost' : gain(h) > 0;
@@ -1041,7 +1099,9 @@ async function transferCity(since) {
   } catch (e) { /* the note without numbers */ }
   $('city-note').innerHTML = `ℹ️ <b>${esc(CITY_INFO.name)}</b>: сбор с ${since} — ${int(CITY_INFO.slots)} срезов
     (≈${fmt(CITY_INFO.slots / 48, 1)} дн.). Прогноз до ${hLabel(maxH).slice(1)} — <b>модель ${esc(src)}</b> без дообучения.${quality}
-    Своя модель — после 1–2 недель данных; подробности на вкладке «Модели».`;
+    ${(CITY_INFO.models || []).includes('own')
+      ? `Рядом учится <b>своя модель ${esc(CITY_GEN[CITY] || '')}</b> — переключатель «Модель» ниже, сравнение на вкладке «Модели».`
+      : 'Своя модель — после 1–2 недель данных; подробности на вкладке «Модели».'}`;
   $('city-note').style.display = '';
 }
 
