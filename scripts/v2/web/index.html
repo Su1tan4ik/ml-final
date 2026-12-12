@@ -878,7 +878,7 @@ async function setClosure(id, status) {
 }
 
 // ---------------------------------------------------------------- MODELS
-const HRU = { 1: '+30 мин', 2: '+60 мин', 4: '+120 мин' };
+const HRU = h => hLabel(+h);   // +30 мин … +90 мин, +2 ч
 async function loadModels() {
   const { report: r } = await api('/api/report');
   if (!r) { $('m-note').innerHTML = '<div class="note">Модель ещё не обучалась.</div>'; return; }
@@ -886,7 +886,7 @@ async function loadModels() {
   const src = tr && (CITY_NAMES[tr.source_city] || tr.source_city);
   $('m-note').innerHTML = tr
     ? `<div class="note">ℹ️ Своей модели у города пока нет. Здесь — модель <b>${esc(src)}</b> (обучена ${local(tr.source_trained_at)}
-        на данных ${esc(src)}) без дообучения, проверенная на данных этого города, которых она не видела: прогнозы с ${local(D.test_from)}
+        на данных ${esc(CITY_GEN[tr.source_city] || src)}) без дообучения, проверенная на данных этого города, которых она не видела: прогнозы с ${local(D.test_from)}
         по ${local(D.to)}. На карту она идёт только для горизонтов, где точнее «как сейчас»; проверка повторяется каждое утро
         на новых данных. Признаки «как обычно в это время» у города пока почти пустые — их заполнит первая неделя сбора.</div>`
     : dataNote(D.slots_with_data, `Модель обучена ${local(r.trained_at)} на этих данных: признаки «сутки/неделю назад» и
@@ -901,22 +901,22 @@ async function loadModels() {
   $('m-reg').innerHTML = `<tr><th>Горизонт</th><th class="n">XGBoost MAE</th><th class="n">«как сейчас» MAE</th><th class="n">«типично» MAE</th>
       <th class="n">XGBoost R²</th><th class="n">«как сейчас» R²</th><th class="n">MAE на пробках: XGB / «как сейчас»</th><th class="n">тест, строк</th></tr>` +
     hs.map(h => { const g = r.horizons[h].regression, c = g.on_congested_targets;
-      return `<tr><td>${HRU[h] || h}</td>${cell(g.xgboost.mae, g.naive_now.mae)}<td class="n">${fmt(g.naive_now.mae, 3)}</td>
+      return `<tr><td>${HRU(h)}</td>${cell(g.xgboost.mae, g.naive_now.mae)}<td class="n">${fmt(g.naive_now.mae, 3)}</td>
         <td class="n">${fmt(g.time_profile.mae, 3)}</td><td class="n">${fmt(g.xgboost.r2, 3)}</td><td class="n">${fmt(g.naive_now.r2, 3)}</td>
         <td class="n">${c ? fmt(c.xgboost.mae, 2) + ' / ' + fmt(c.naive_now.mae, 2) : '—'}</td><td class="n">${int(r.horizons[h].rows.test)}</td></tr>`; }).join('');
-  chart('ch-mae', { type: 'bar', data: { labels: hs.map(h => HRU[h] || h), datasets: [
+  chart('ch-mae', { type: 'bar', data: { labels: hs.map(h => HRU(h)), datasets: [
       { label: 'XGBoost', data: hs.map(h => r.horizons[h].regression.xgboost.mae), backgroundColor: '#3d8bff' },
       { label: '«как сейчас»', data: hs.map(h => r.horizons[h].regression.naive_now.mae), backgroundColor: '#6b7280' },
       { label: '«типично в это время»', data: hs.map(h => r.horizons[h].regression.time_profile.mae), backgroundColor: '#a78bfa' }] },
     options: { maintainAspectRatio: false, scales: { y: { title: { display: true, text: 'MAE, балл' } } } } });
   $('m-cls').innerHTML = `<tr><th>Горизонт</th><th class="n">XGBoost F1</th><th class="n">«как сейчас» F1</th><th class="n">Precision</th>
       <th class="n">Recall</th><th class="n">ROC-AUC</th><th class="n">Порог</th><th class="n">Доля пробок в тесте</th></tr>` +
-    hs.map(h => { const c = r.horizons[h].classification; if (!c) return `<tr><td>${HRU[h] || h}</td><td colspan="7" class="muted">мало примеров пробок для классификатора</td></tr>`;
-      return `<tr><td>${HRU[h] || h}</td><td class="n ${c.xgboost.f1 > c.naive_now.f1 ? 'better' : 'worse'}">${fmt(c.xgboost.f1, 3)}</td>
+    hs.map(h => { const c = r.horizons[h].classification; if (!c) return `<tr><td>${HRU(h)}</td><td colspan="7" class="muted">мало примеров пробок для классификатора</td></tr>`;
+      return `<tr><td>${HRU(h)}</td><td class="n ${c.xgboost.f1 > c.naive_now.f1 ? 'better' : 'worse'}">${fmt(c.xgboost.f1, 3)}</td>
         <td class="n">${fmt(c.naive_now.f1, 3)}</td><td class="n">${fmt(c.xgboost.precision, 3)}</td><td class="n">${fmt(c.xgboost.recall, 3)}</td>
         <td class="n">${fmt(c.xgboost.roc_auc, 3)}</td><td class="n">${fmt(c.threshold, 3)}</td><td class="n">${fmt(c.xgboost.positive_rate * 100, 1)}%</td></tr>`; }).join('');
   const h0 = hs[0], imp = Object.entries(r.horizons[h0].feature_gain_share || {});
-  $('m-fh').textContent = HRU[h0] || h0;
+  $('m-fh').textContent = HRU(h0);
   chart('ch-imp', { type: 'bar', data: { labels: imp.map(e => e[0]), datasets: [{ label: 'доля gain', data: imp.map(e => +(e[1] * 100).toFixed(1)), backgroundColor: '#3d8bff' }] },
     options: { indexAxis: 'y', maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { title: { display: true, text: '%' } } } } });
 }
@@ -985,6 +985,7 @@ const FORECAST_TABS = ['fc', 'check', 'closures', 'models', 'recs'];
 // recommendations of its own yet): only the short-term forecast and the model check
 const TRANSFER_HIDDEN_TABS = ['check', 'closures', 'recs'];
 const CITY_NAMES = { almaty: 'Алматы', astana: 'Астана' };
+const CITY_GEN = { almaty: 'Алматы', astana: 'Астаны' };          // «на данных …»
 const hideTabs = tabs => {
   tabs.forEach(t => { const b = document.querySelector(`header .tab[data-tab="${t}"]`); if (b) b.style.display = 'none'; });
   if (tabs.includes((location.hash || '#map').slice(1))) show('map');
@@ -1033,7 +1034,7 @@ async function transferCity(since) {
     const served = h => sv && sv.horizons && sv.horizons[h] ? sv.horizons[h].score === 'xgboost' : gain(h) > 0;
     const won = hs.filter(served), lost = hs.filter(h => !served(h));
     quality = won.length
-      ? ` На данных ${esc(CITY_INFO.name)} (${local(r.data.test_from)} — ${local(r.data.to)}) она ошибается меньше, чем «как сейчас»:
+      ? ` На данных ${esc(CITY_GEN[CITY] || 'этого города')} (${local(r.data.test_from)} — ${local(r.data.to)}) она ошибается меньше, чем «как сейчас»:
           ${won.map(h => `${hLabel(+h)} — на <b>${fmt(gain(h), 0)}%</b>`).join(', ')}.`
         + (lost.length ? ` Для ${lost.map(h => hLabel(+h)).join(', ')} она не лучше — там на карте «как сейчас».` : '')
       : ' На данных этого города она пока не лучше «как сейчас», поэтому на карте «как сейчас».';
