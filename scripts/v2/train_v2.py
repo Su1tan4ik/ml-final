@@ -45,8 +45,8 @@ from sklearn.metrics import (f1_score, mean_absolute_error, mean_squared_error, 
 
 from common import ROOT
 from db import connect
-from features_v2 import (ALMATY_UTC_OFFSET, CLOSURE_FEATURES, FEATURES, FREE, GOOD_SLOT_SHARE, SHORT_HORIZONS, TARGET_ABSOLUTE, TARGET_PROFILE, TARGET_RESIDUAL, _slot_hist,
-                         build_rows, closures_in, color_level, interval_bounds, interval_group, jam_lift, keep_red, lift_group,
+from features_v2 import (ALMATY_UTC_OFFSET, CLOSURE_FEATURES, FEATURES, FREE, features_for, GOOD_SLOT_SHARE, SHORT_HORIZONS, SLOT, TARGET_ABSOLUTE, TARGET_PROFILE, TARGET_RESIDUAL, slot_stats,
+                         build_rows, closures_in, color_level, day_type, interval_bounds, interval_group, jam_lift, keep_red, lift_group,
                          load_matrix,
                          orange_lift,
                          model_score, naive_forecast,
@@ -74,6 +74,9 @@ PREVIOUS_SETUP = (TARGET_ABSOLUTE, "reg:squarederror")   # production before fea
 RED = 6.5                 # map colour "red" and worse
 LIFT_THRESHOLDS = [0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
 LIFT_LEVELS = [6.5, 7.5]          # lift to red: the colour the median regressor rarely reaches
+# The red classifier (y >= RED, xgb_red_h*.json, 2026-12-09) gives lower probabilities than the jam one
+# (red is rarer), so its red lift is searched over lower thresholds too
+RED_LIFT_THRESHOLDS = [0.2, 0.25, 0.3, 0.35, 0.4, 0.5, 0.6, 0.7]
 LIFT_MAX_MAE_LOSS = 0.02          # the lift may cost at most +2% MAE ...
 LIFT_MAX_COLOR_LOSS = 0.01        # ... and 1 pp of colour agreement with Yandex
 LIFT_MIN_RED_F1_GAIN = 0.02       # and must find red (jam) segments noticeably better
@@ -212,7 +215,8 @@ def publish(stage, out):
     (atomic per file; meta.json last) and drop model files of horizons not trained this
     time. predict_v2 runs every 30 min in parallel with training and must never read a
     half-written model or an old classifier left over from an earlier run."""
-    new = sorted(stage.iterdir(), key=lambda f: f.name == "meta.json")
+    # red classifiers first: a jam classifier whose lift names "source: red" finds its file in place
+    new = sorted(stage.iterdir(), key=lambda f: (f.name == "meta.json", not f.name.startswith("xgb_red_")))
     for f in new:
         os.replace(f, out / f.name)
     names = {f.name for f in new}
@@ -220,6 +224,16 @@ def publish(stage, out):
         if f.name not in names:
             f.unlink()
     shutil.rmtree(stage, ignore_errors=True)
+
+
+def long_compare(y, long_fc, served) -> dict:
+    """What the map shows (model with lifts) vs the 3-week forecast it replaces, on the same rows."""
+    jo = y >= CONGESTED
+    return {"mae": round(float(mean_absolute_error(y, long_fc)), 4),
+            "mae_map_same_rows": round(float(mean_absolute_error(y, served)), 4),
+            "jam_f1": round(float(f1_score(jo, long_fc >= CONGESTED, zero_division=0)), 4),
+            "jam_f1_map_same_rows": round(float(f1_score(jo, served >= CONGESTED, zero_division=0)), 4),
+            "n": int(len(y))}
 
 
 def map_metrics(y, score):
@@ -332,12 +346,12 @@ def lift_acceptable(plain: dict, lifted: dict) -> bool:
             and lifted["same_color"] >= plain["same_color"] - LIFT_MAX_COLOR_LOSS)
 
 
-def choose_jam_lift(y_val, score_val, p_val):
+def choose_jam_lift(y_val, score_val, p_val, thresholds=LIFT_THRESHOLDS):
     """(threshold, level) of jam_lift with the best red F1 on the validation tail among the
     acceptable ones (lift_acceptable, red share capped), or None."""
     plain = map_metrics(y_val, score_val)
     best, best_f1 = None, -1.0
-    for t in LIFT_THRESHOLDS:
+    for t in thresholds:
         for level in LIFT_LEVELS:
             m = map_metrics(y_val, jam_lift(score_val, p_val, t, level))
             if (lift_acceptable(plain, m) and m["red_forecast"] <= LIFT_RED_RATE_CAP * m["red_observed"]
@@ -422,14 +436,15 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
     active = (n_obs >= min_obs) & (free_share < INACTIVE_FREE_SHARE)
     print(f"active units (train period): {active.sum():,} / {len(active):,}")
 
-    hist = _slot_hist(S, panel.slots)
+    hist = slot_stats(S, panel.slots)
     # closure features only when the train period holds enough closures to learn from
     n_cl = closures_in(panel, range(split))
-    feats = FEATURES + CLOSURE_FEATURES if n_cl >= MIN_CLOSURES_FOR_FEATURE else list(FEATURES)
+    base_feats = features_for(horizons)          # short-term or "today" model set
+    feats = base_feats + CLOSURE_FEATURES if n_cl >= MIN_CLOSURES_FOR_FEATURE else list(base_feats)
     peak_hours = find_peak_hours(panel, active, split)
     print(f"peak hours (Almaty, weekdays): {peak_hours}")
-    print(f"closures active in the train period: {n_cl} -> closure features "
-          + ("ON" if feats != FEATURES else f"off (need >= {MIN_CLOSURES_FOR_FEATURE})"))
+    print(f"{len(base_feats)} features; closures active in the train period: {n_cl} -> closure features "
+          + ("ON" if feats != base_feats else f"off (need >= {MIN_CLOSURES_FOR_FEATURE})"))
     out.mkdir(parents=True, exist_ok=True)
     report = {"trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
               "data": {"from": lo.isoformat(), "to": hi.isoformat(), "slots": int(T),
@@ -439,7 +454,7 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
                        "small_data": bool(have.sum() < 48 * 7)},
               "congested_score": CONGESTED, "target": target, "objective": objective,
               "peak_hours": peak_hours,
-              "closure_features": {"used": feats != FEATURES, "closures_in_train": n_cl,
+              "closure_features": {"used": feats != base_feats, "closures_in_train": n_cl,
                                    "min_closures": MIN_CLOSURES_FOR_FEATURE},
               "horizons": {}}
 
@@ -504,27 +519,49 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
             res_h["classification"] = {"threshold": round(thr, 3),
                                        "xgboost": cls_metrics(cong.astype(int), pt >= thr, pt),
                                        "naive_now": cls_metrics(cong.astype(int), naive >= CONGESTED)}
+            yv = val["y"].values
+            # red classifier (y >= RED): red is a narrower target than "jam"; the red steps below take
+            # whichever of the two classifiers finds red better on validation
+            sources, red_cls = {"jam": (pv, pt)}, None
+            yr_fit, yr_val = (fit["y"] >= RED).astype(int), (yv >= RED).astype(int)
+            if yr_fit.sum() >= 20 and yr_val.sum() >= 5:
+                red_cls = xgb.XGBClassifier(**CLS_PARAMS)
+                red_cls.fit(fit[feats], yr_fit, eval_set=[(val[feats], yr_val)], verbose=False)
+                prv, prt = red_cls.predict_proba(val[feats])[:, 1], red_cls.predict_proba(test[feats])[:, 1]
+                sources["red"] = (prv, prt)
+                rthr = float(grid[np.argmax([f1_score(yr_val, prv >= g, zero_division=0) for g in grid])])
+                res_h["red_classification"] = {"threshold": round(rthr, 3),
+                                               "xgboost": cls_metrics((y >= RED).astype(int), prt >= rthr, prt),
+                                               "naive_now": cls_metrics((y >= RED).astype(int), naive >= RED)}
             # How the score is shown on the map — a chain of three steps on top of the median
             # regressor (which is cautious with jams). Each step is kept only if it improves its own
             # metric on the TEST rows at a bounded MAE cost (all chosen on validation):
             #   1. red lift: classifier sure -> red; separate settings for peak hours and the rest
             #   2. orange lift: classifier says "jam" (p >= its F1 threshold) -> at least orange
             #   3. keep red: red now and classifier at least `keep_red_p` sure -> stays red
-            yv = val["y"].values
             plain, plain_v = map_metrics(y, pred), map_metrics(yv, pred_val)
             naive_mae = res_h["regression"]["naive_now"]["mae"]
             lifted_score, lifted_val, groups, by_group = pred.copy(), pred_val.copy(), {}, {}
             for g, mv, mt in (("peak", pk_val, pk_test), ("offpeak", ~pk_val, ~pk_test)):
-                info = {"threshold": None, "level": None, "serve": False}
-                lift = choose_jam_lift(yv[mv], pred_val[mv], pv[mv]) if mv.sum() >= 1000 and mt.sum() >= 1000 else None
-                if lift:
-                    t, level = lift
-                    g_plain, g_lift = map_metrics(y[mt], pred[mt]), map_metrics(y[mt], jam_lift(pred[mt], pt[mt], t, level))
-                    info.update(threshold=t, level=level, serve=bool(lift_acceptable(g_plain, g_lift)))
+                info = {"threshold": None, "level": None, "source": None, "serve": False}
+                best = None                       # (validation red F1, source, (threshold, level))
+                if mv.sum() >= 1000 and mt.sum() >= 1000:
+                    for src, (sv, _) in sources.items():
+                        lift = choose_jam_lift(yv[mv], pred_val[mv], sv[mv],
+                                               RED_LIFT_THRESHOLDS if src == "red" else LIFT_THRESHOLDS)
+                        if lift:
+                            f = map_metrics(yv[mv], jam_lift(pred_val[mv], sv[mv], *lift))["red_f1"]
+                            if best is None or f > best[0]:
+                                best = (f, src, lift)
+                if best:
+                    _, src, (t, level) = best
+                    sv, st = sources[src]
+                    g_plain, g_lift = map_metrics(y[mt], pred[mt]), map_metrics(y[mt], jam_lift(pred[mt], st[mt], t, level))
+                    info.update(threshold=t, level=level, source=src, serve=bool(lift_acceptable(g_plain, g_lift)))
                     by_group[g] = {"plain": g_plain, "lifted": g_lift, "rows": int(mt.sum())}
                     if info["serve"]:
-                        lifted_score[mt] = jam_lift(pred[mt], pt[mt], t, level)
-                        lifted_val[mv] = jam_lift(pred_val[mv], pv[mv], t, level)
+                        lifted_score[mt] = jam_lift(pred[mt], st[mt], t, level)
+                        lifted_val[mv] = jam_lift(pred_val[mv], sv[mv], t, level)
                 groups[g] = info
             lifted = map_metrics(y, lifted_score)
             serve = (any(v["serve"] for v in groups.values()) and lifted["mae"] < naive_mae
@@ -539,25 +576,37 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
                          and orange["mae"] <= plain["mae"] * (1 + LIFT_MAX_MAE_LOSS + 0.01))
             if not orange_ok:
                 o_test, o_val, orange = lifted_score, lifted_val, lifted
-            # 3. keep red: threshold on the classifier chosen on validation
-            kp = choose_keep_red(yv, o_val, pv, val["cur"].values, plain_v)
-            kr = map_metrics(y, keep_red(o_test, pt, test["cur"].values, kp)) if kp is not None else orange
+            # 3. keep red: threshold on the classifier (the one better on validation) chosen on validation
+            kp, ksrc, kbest = None, None, -1.0
+            for src, (sv, _) in sources.items():
+                p_ = choose_keep_red(yv, o_val, sv, val["cur"].values, plain_v)
+                if p_ is not None:
+                    f = map_metrics(yv, keep_red(o_val, sv, val["cur"].values, p_))["red_f1"]
+                    if f > kbest:
+                        kp, ksrc, kbest = p_, src, f
+            kt = sources[ksrc][1] if ksrc else pt
+            kr = map_metrics(y, keep_red(o_test, kt, test["cur"].values, kp)) if kp is not None else orange
             keep_ok = (kp is not None and kr["red_f1"] >= orange["red_f1"] + LIFT_MIN_RED_F1_GAIN
                        and kr["mae"] < naive_mae and kr["mae"] <= plain["mae"] * (1 + LIFT_MAX_MAE_LOSS + 0.01))
             served_m = kr if keep_ok else orange
-            served_test = keep_red(o_test, pt, test["cur"].values, kp) if keep_ok else o_test
+            served_test = keep_red(o_test, kt, test["cur"].values, kp) if keep_ok else o_test
             res_h["jam_lift"] = {"peak_hours": peak_hours, "groups": groups, "serve": bool(serve),
                                  "orange": {"threshold": thr, "serve": bool(orange_ok)},
-                                 "keep_red": {"p": kp, "serve": bool(keep_ok)},
+                                 "keep_red": {"p": kp, "source": ksrc, "serve": bool(keep_ok)},
                                  "test": {"plain": plain, "lifted": lifted, "orange": orange, "keep_red": kr,
                                           "final": served_m, "naive_now": map_metrics(y, naive), "by_group": by_group}}
+            used_red = (serve and any(v["serve"] and v["source"] == "red" for v in groups.values())
+                        or keep_ok and ksrc == "red")
             if serve or orange_ok or keep_ok:   # travels with the classifier file (race-free, like the target)
                 cls.get_booster().set_attr(jam_lift=json.dumps({
                     "peak_hours": peak_hours,
-                    **{g: ({"threshold": v["threshold"], "level": v["level"]} if serve and v["serve"] else None)
-                       for g, v in groups.items()},
+                    **{g: ({"threshold": v["threshold"], "level": v["level"], "source": v["source"]}
+                           if serve and v["serve"] else None) for g, v in groups.items()},
                     "orange_threshold": thr if orange_ok else None,
-                    "keep_red_p": kp if keep_ok else None}))
+                    "keep_red_p": kp if keep_ok else None,
+                    "keep_red_source": ksrc if keep_ok else None}))
+            if used_red:                          # before the jam classifier that names it: a forecast never
+                red_cls.save_model(out / f"xgb_red_h{h}.json")   # sees "source: red" without the file
             cls.save_model(out / f"xgb_cls_h{h}.json")
         else:
             res_h["classification"] = None
@@ -568,13 +617,16 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
             lf = long_fc[test["unit"].values, test["t"].values + h]
             m = np.isfinite(lf)
             if m.sum() >= 1000:
-                jo = y[m] >= CONGESTED
-                res_h["regression"]["long_forecast"] = {
-                    "mae": round(float(mean_absolute_error(y[m], lf[m])), 4),
-                    "mae_map_same_rows": round(float(mean_absolute_error(y[m], served_test[m])), 4),
-                    "jam_f1": round(float(f1_score(jo, lf[m] >= CONGESTED, zero_division=0)), 4),
-                    "jam_f1_map_same_rows": round(float(f1_score(jo, served_test[m] >= CONGESTED, zero_division=0)), 4),
-                    "n": int(m.sum())}
+                res_h["regression"]["long_forecast"] = long_compare(y[m], lf[m], served_test[m])
+                # weekdays and weekends / holidays apart: the model may win on one and lose on the
+                # other (live 06-07.12: lost on Sunday, -8..-17% MAE on Monday); predict_v2 serves
+                # it per day type of the target
+                tj = test["t"].values.astype(np.int64) + h
+                uj = np.unique(tj)
+                kinds = np.array([day_type(panel.slots[0] + SLOT * int(j)) for j in uj])[np.searchsorted(uj, tj)]
+                res_h["regression"]["long_forecast"]["by_day_type"] = {
+                    k: long_compare(y[mk], lf[mk], served_test[mk])
+                    for k in ("weekday", "weekend") for mk in [m & (kinds == k)] if mk.sum() >= 1000}
 
         # 90% prediction interval (quantile model + conformal offset); served if test coverage is sane
         qm = fit_interval(fit, val, feats, pk_val, peak_hours, target)

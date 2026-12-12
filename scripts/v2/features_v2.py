@@ -13,6 +13,7 @@ Main entry points:
 from __future__ import annotations
 
 import json
+import warnings
 from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta, timezone
 
@@ -54,6 +55,35 @@ FEATURES = [
     # snow (Open-Meteo snowfall, cm): in the last hour / 6 h (roads stay slippery after it stops) / 24 h
     "snow_1h", "snow_6h", "snow_24h",
 ]
+# Accuracy round 2026-12-09 (exp_accuracy.py, data/v2/exp9): candidate features, all known at the origin t,
+# "typical" values from previous days only. build_rows always computes them; the model uses those in FEATURES.
+EXTRA_FEATURES = {
+    "anom": ["hist_now", "dev_now", "dev_mean_6", "nb_dev", "prof_delta"],      # how unusual the road is now
+    "city": ["city_dev", "city_dev_lag2", "area_dev"],                         # ... the whole city / ~2 km area
+    "jamfreq": ["slot_jam_share", "slot_red_share", "slot_hist_std"],          # how often the target slot jams
+    "trend": ["diff_3", "roll_mean_12", "roll_max_12"],                        # longer trend (6 h)
+    "dow": ["dow_hist_mean"],                                                  # same weekday 1-3 weeks ago
+}
+ALL_EXTRA = [f for g in EXTRA_FEATURES.values() for f in g]
+# Taken into the model (same split, 4M training rows, test 05-09.12, 11.4M rows): all four together cut
+# MAE 0.2915 -> 0.2890 at 30 min and 0.3252 -> 0.3206 at 2 h and raised jam average precision
+# 0.582 -> 0.595 / 0.525 -> 0.536. "dow" is left out: no gain at 30 min, worse at 2 h (0.3271), and it
+# would need 3 weeks of history in every live forecast instead of 8 days.
+USED_EXTRA = ["anom", "city", "jamfreq", "trend"]
+BASE_FEATURES = list(FEATURES)
+FEATURES = BASE_FEATURES + [f for g in USED_EXTRA for f in EXTRA_FEATURES[g]]
+# The "today" models (3-10 h, models_v2/day) take only "jamfreq": at 6 h it cut MAE 0.3539 -> 0.3410 and the
+# map MAE 0.3665 -> 0.3575; with all groups the model stopped after 28 trees and was no better (0.3541) —
+# hours ahead, "how unusual it is right now" says little and only adds noise to early stopping.
+DAY_EXTRA = ["jamfreq"]
+FEATURES_DAY = BASE_FEATURES + [f for g in DAY_EXTRA for f in EXTRA_FEATURES[g]]
+
+
+def features_for(horizons) -> list[str]:
+    """Feature list of a model set: short-term (30 min .. 2 h) or the "today" models (3 .. 10 h)."""
+    return list(FEATURES_DAY if max(horizons) > max(SHORT_HORIZONS) else FEATURES)
+JAM_SCORE, RED_SCORE = 5.5, 6.5           # orange+ / red (= train_v2 CONGESTED / RED)
+AREA_CELL_DEG = (0.02, 0.025)             # ~2.2 x 2.1 km cells in Almaty
 # Road closures from the city's Telegram channel (closures.py): the unit's own edge is closed at
 # the TARGET time / how many neighbouring units are. Only closures whose post was published by the
 # ORIGIN time count (no leakage). train_v2 uses them only once the training period holds enough
@@ -295,6 +325,44 @@ def _slot_hist(S: np.ndarray, slots: pd.DatetimeIndex, days: float | None = SLOT
     return mean, cnt
 
 
+def slot_stats(S: np.ndarray, slots: pd.DatetimeIndex) -> tuple:
+    """_slot_hist plus, over the same causal window, how often the slot was orange+ / red and how
+    much the score varies there: (mean, count, jam share, red share, std). Pass as build_rows(hist=)."""
+    hm, hn = _slot_hist(S, slots)
+    miss = np.isnan(S)
+    jam, _ = _slot_hist(np.where(miss, np.nan, S >= JAM_SCORE).astype(np.float32), slots)
+    red, _ = _slot_hist(np.where(miss, np.nan, S >= RED_SCORE).astype(np.float32), slots)
+    sq, _ = _slot_hist(S * S, slots)
+    with np.errstate(invalid="ignore"):
+        std = np.sqrt(np.maximum(sq - hm * hm, 0)).astype(np.float32)
+    return hm, hn, jam, red, std
+
+
+def _area_mean(cell: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """Mean of x (NaN-aware) over the units of each cell, given back per unit (NaN: no cell / data)."""
+    m = (cell >= 0) & ~np.isnan(x)
+    n_cells = int(cell.max()) + 1 if (cell >= 0).any() else 0
+    s = np.bincount(cell[m], weights=x[m], minlength=n_cells)
+    c = np.bincount(cell[m], minlength=n_cells)
+    out = np.full(len(x), np.nan, np.float32)
+    ok = cell >= 0
+    with np.errstate(invalid="ignore", divide="ignore"):
+        out[ok] = np.where(c[cell[ok]] > 0, s[cell[ok]] / np.maximum(c[cell[ok]], 1), np.nan)
+    return out
+
+
+def area_cells(units: pd.DataFrame) -> np.ndarray:
+    """~2 km grid cell of each unit (from its centroid), -1 without coordinates. The cell is a function
+    of the coordinates only, so the same road gets the same neighbours in training and live."""
+    lat, lon = units["lat"].values.astype(float), units["lon"].values.astype(float)
+    ok = np.isfinite(lat) & np.isfinite(lon)
+    code = np.floor(lat[ok] / AREA_CELL_DEG[0]).astype(np.int64) * 100_000 + np.floor(lon[ok] / AREA_CELL_DEG[1]).astype(np.int64)
+    cell = np.full(len(lat), -1, np.int64)
+    if ok.any():
+        cell[ok] = np.unique(code, return_inverse=True)[1]
+    return cell
+
+
 def naive_forecast(df: pd.DataFrame) -> np.ndarray:
     """Baseline "traffic in h slots = traffic now" (now -> typical for the slot -> free).
     Used as the yardstick in training and served instead of the model where it loses."""
@@ -379,6 +447,13 @@ def color_level(score) -> np.ndarray:
     return np.digitize(np.asarray(score, dtype=float), COLOR_BOUNDS)
 
 
+def day_type(target_ts) -> str:
+    """'weekend' for a Saturday / Sunday / public holiday in Almaty, else 'weekday'. Traffic on such
+    days follows another rhythm; the "today" models are judged and served separately for each."""
+    loc = pd.Timestamp(target_ts).tz_convert("UTC") + pd.Timedelta(hours=ALMATY_UTC_OFFSET)
+    return "weekend" if loc.day_of_week >= 5 or cal_flags(loc.date())[0] else "weekday"
+
+
 def lift_group(target_ts, peak_hours) -> str:
     """'peak' for a weekday target time (Almaty) whose hour is one of peak_hours, else 'offpeak'."""
     loc = pd.Timestamp(target_ts).tz_convert("UTC") + pd.Timedelta(hours=ALMATY_UTC_OFFSET)
@@ -415,20 +490,38 @@ def extend(p: Panel, k: int) -> Panel:
     return Panel(S, p.units, slots, p.weather, p.adj, p.closures)
 
 
-def _nb(adj: sp.csr_matrix, x: np.ndarray):
-    """Neighbour mean and max of vector x (NaN-aware)."""
+def _nanmean(x, axis=None):
+    with warnings.catch_warnings():                 # all-NaN rows -> NaN, quietly
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return np.nanmean(x, axis=axis)
+
+
+def _nanmax(x, axis=None):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return np.nanmax(x, axis=axis)
+
+
+def _nb_mean(adj: sp.csr_matrix, x: np.ndarray) -> np.ndarray:
+    """Neighbour mean of vector x (NaN-aware)."""
     m = ~np.isnan(x)
     s = adj @ np.where(m, x, 0)
     c = adj @ m.astype(np.float32)
     with np.errstate(invalid="ignore", divide="ignore"):
-        mean = np.where(c > 0, s / c, np.nan)
+        return np.where(c > 0, s / c, np.nan).astype(np.float32)
+
+
+def _nb(adj: sp.csr_matrix, x: np.ndarray):
+    """Neighbour mean and max of vector x (NaN-aware)."""
+    m = ~np.isnan(x)
+    mean = _nb_mean(adj, x)
     # max via sparse: replace missing with -inf
     xx = np.where(m, x, -np.inf)
     A = adj.tocoo()
     mx = np.full(len(x), -np.inf, np.float32)
     np.maximum.at(mx, A.row, xx[A.col])
     mx[np.isinf(mx)] = np.nan
-    return mean.astype(np.float32), mx
+    return mean, mx
 
 
 def build_rows(p: Panel, h: int, t_idx, with_target: bool = True,
@@ -437,14 +530,19 @@ def build_rows(p: Panel, h: int, t_idx, with_target: bool = True,
     """
     Feature rows for every unit at each origin slot index in t_idx, forecasting t+h.
     If with_target, rows whose target is missing are dropped.
-    hist = precomputed _slot_hist(S, slots) to avoid recomputation.
-    unit_mask = only these units get rows (neighbour features still use all units).
-    frac < 1 = random subsample of rows (memory cap for training).
+    hist = precomputed slot_stats(S, slots) (or the older (mean, count) of _slot_hist) to avoid
+    recomputation. unit_mask = only these units get rows (neighbour / city features still use all
+    units). frac < 1 = random subsample of rows (memory cap for training).
     """
     rng = np.random.default_rng(seed)
     S, n = p.S, p.S.shape[0]
-    hm, hn = hist if hist is not None else _slot_hist(S, p.slots)
+    if hist is None:
+        hist = slot_stats(S, p.slots)
+    elif len(hist) < 5:
+        hist = tuple(hist[:2]) + slot_stats(S, p.slots)[2:]
+    hm, hn, jam, red, sd = hist
     static = p.units
+    cell = area_cells(static)
     frames = []
     for t in np.atleast_1d(t_idx):
         tgt = t + h
@@ -462,6 +560,23 @@ def build_rows(p: Panel, h: int, t_idx, with_target: bool = True,
             rm, rs, rx = np.nanmean(W, 1), np.nanstd(W, 1), np.nanmax(W, 1)
         nbm, nbx = _nb(p.adj, cur)
         nbm1, _ = _nb(p.adj, W[:, -2])
+        # how unusual the road / area / city is now: deviation from the typical value of each slot
+        Hw = _col(hm, np.arange(t - 5, t + 1))
+        Dw = W - Hw
+        dev = Dw[:, -1]
+        W12 = _col(S, np.arange(t - 11, t + 1))
+        lag2 = _col(S, [t - 2])[:, 0] - _col(hm, [t - 2])[:, 0]
+        hm_t = _col(hm, [tgt])[:, 0]
+        extra = {
+            "hist_now": Hw[:, -1], "dev_now": dev, "dev_mean_6": _nanmean(Dw, 1),
+            "nb_dev": _nb_mean(p.adj, dev), "prof_delta": hm_t - Hw[:, -1],
+            "city_dev": np.float32(_nanmean(dev)), "city_dev_lag2": np.float32(_nanmean(lag2)),
+            "area_dev": _area_mean(cell, dev),
+            "slot_jam_share": _col(jam, [tgt])[:, 0], "slot_red_share": _col(red, [tgt])[:, 0],
+            "slot_hist_std": _col(sd, [tgt])[:, 0],
+            "diff_3": cur - W[:, -4], "roll_mean_12": _nanmean(W12, 1), "roll_max_12": _nanmax(W12, 1),
+            "dow_hist_mean": _nanmean(_col(S, [tgt - 7 * PER_DAY * k for k in (1, 2, 3)]), 1),
+        }
         ts_t = p.slots[0] + pd.Timedelta(minutes=30 * tgt)
         local = ts_t + pd.Timedelta(hours=ALMATY_UTC_OFFSET)
         closed = closed_units(p, p.slots[0] + pd.Timedelta(minutes=30 * int(t)), ts_t)
@@ -488,6 +603,7 @@ def build_rows(p: Panel, h: int, t_idx, with_target: bool = True,
             **{c: (p.weather[c].iloc[t] if c in p.weather and t < len(p.weather) else np.nan)
                for c in ("snow_1h", "snow_6h", "snow_24h")},
             "closed": closed.astype(np.int8), "nb_closed": (p.adj @ closed).astype(np.float32),
+            **extra,
         })
         f["unit"] = np.arange(n)
         f["t"] = t
@@ -495,7 +611,8 @@ def build_rows(p: Panel, h: int, t_idx, with_target: bool = True,
             f["y"] = y
         frames.append(f[keep])
     if not frames:
-        return pd.DataFrame(columns=FEATURES + CLOSURE_FEATURES + ["unit", "t"] + (["y"] if with_target else []))
+        return pd.DataFrame(columns=list(dict.fromkeys(FEATURES + CLOSURE_FEATURES + ALL_EXTRA)) + ["unit", "t"]
+                            + (["y"] if with_target else []))
     out = pd.concat(frames, ignore_index=True)
     # slot_hist_mean is the typical value for the target slot; when there is no history
     # yet, leave NaN (XGBoost handles missing natively — no leaky fill)

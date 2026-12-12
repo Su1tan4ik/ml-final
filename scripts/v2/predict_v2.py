@@ -32,8 +32,9 @@ import xgboost as xgb
 
 from common import ROOT
 from db import connect
-from features_v2 import (FREE, SHORT_HORIZONS, SLOT_HIST_DAYS, TARGET_ABSOLUTE, _slot_hist, build_rows, extend, interval_bounds,
-                         jam_lift, keep_red, lift_group, load_matrix, model_score, naive_forecast, orange_lift)
+from features_v2 import (FREE, SHORT_HORIZONS, SLOT_HIST_DAYS, TARGET_ABSOLUTE, build_rows, slot_stats, extend, interval_bounds,
+                         day_type, jam_lift, keep_red, lift_group, load_matrix, model_score, naive_forecast,
+                         orange_lift)
 
 MODELS = ROOT / "models_v2"
 HISTORY_DAYS = 8          # week_ago and slot_hist_mean (SLOT_HIST_DAYS) need 7 days + horizon
@@ -46,7 +47,7 @@ DAY_KEEP_HOURS = 48        # rows of the 3-10 h horizons: a forecast made 10 h b
                            # when monitoring checks that day the next morning
 
 
-def choose(report: dict | None, h: int) -> tuple[bool, bool]:
+def choose(report: dict | None, h: int, day: str | None = None) -> tuple[bool, bool]:
     """(serve regressor, serve classifier) for horizon h: only where the model beat the naive
     "as now" forecast on the held-out test period of its last training. Early on (< ~1 day of
     data) the model cannot know the daily pattern and loses; serving it would make the map
@@ -54,12 +55,16 @@ def choose(report: dict | None, h: int) -> tuple[bool, bool]:
     Beyond the short horizons the map would otherwise show the 3-week forecast, so the model (as
     served, with the jam lifts) is compared with it on the same test rows: at most +3% MAE and a
     clearly higher jam F1 (the trade the short-term lifts are allowed), or a lower MAE when the
-    report has no jam F1. Without that comparison it must beat "typical for this time"."""
+    report has no jam F1. Without that comparison it must beat "typical for this time".
+    day = day_type of the target ('weekday' / 'weekend'): judged on that kind of day only, when the
+    report has it (one Sunday in the test days must not switch the model off for Monday)."""
     r = ((report or {}).get("horizons") or {}).get(str(h)) or {}
     reg, cls = r.get("regression") or {}, r.get("classification") or {}
     use_reg = bool(reg) and reg["xgboost"]["mae"] < reg["naive_now"]["mae"]
     if use_reg and h > max(SHORT_HORIZONS):
         lf = reg.get("long_forecast")
+        if lf and day and (lf.get("by_day_type") or {}).get(day):
+            lf = lf["by_day_type"][day]
         if lf and "jam_f1" in lf:
             use_reg = (lf["mae_map_same_rows"] <= lf["mae"] * (1 + LONG_MAX_MAE_LOSS)
                        and lf["jam_f1_map_same_rows"] >= lf["jam_f1"] + LONG_MIN_JAM_F1_GAIN)
@@ -72,10 +77,18 @@ def choose(report: dict | None, h: int) -> tuple[bool, bool]:
     return use_reg, use_cls
 
 
-def serve_scores(X, features, meta_target, cong, reg=None, cls=None, target_ts=None):
+def uses_red(cls) -> bool:
+    """Does this jam classifier's map chain take a red step from the red classifier (xgb_red_h*.json)?"""
+    jl = json.loads(cls.get_booster().attr("jam_lift") or "{}")
+    return (any(isinstance(v, dict) and v.get("source") == "red" for v in jl.values())
+            or jl.get("keep_red_source") == "red")
+
+
+def serve_scores(X, features, meta_target, cong, reg=None, cls=None, target_ts=None, red=None):
     """(score, p_congested, info) for one horizon from the models chosen for serving (None = naive).
     The target and the jam lift are read from the model files themselves (set by train_v2); the
-    lift has separate settings for peak hours, picked by the target time."""
+    lift has separate settings for peak hours, picked by the target time. A red step whose
+    "source" is the red classifier uses `red`; without that file the step is skipped."""
     info = {"score": "naive_now", "target": None, "p_congested": "naive_now", "jam_lift": None}
     if reg is not None:
         target = reg.get_booster().attr("target") or meta_target
@@ -93,15 +106,20 @@ def serve_scores(X, features, meta_target, cong, reg=None, cls=None, target_ts=N
             params = jl.get(group)
         elif b.attr("jam_lift_threshold") and b.attr("jam_lift_level"):   # models before the peak split
             params = {"threshold": float(b.attr("jam_lift_threshold")), "level": float(b.attr("jam_lift_level"))}
-        if reg is not None and params:           # lift was tuned on the model score, not on naive
-            score = jam_lift(score, p_cong, params["threshold"], params["level"])
+        p_red = red.predict_proba(X[features])[:, 1] if red is not None else None
+        src = lambda name: p_red if name == "red" else p_cong          # noqa: E731
+        if reg is not None and params and src(params.get("source")) is not None:   # tuned on the model score
+            score = jam_lift(score, src(params.get("source")), params["threshold"], params["level"])
             info["jam_lift"] = {**params, "group": group}
         if reg is not None and jl.get("orange_threshold") is not None:   # classifier "jam" -> at least orange
             score = orange_lift(score, p_cong, float(jl["orange_threshold"]))
             info["orange_lift"] = float(jl["orange_threshold"])
-        if reg is not None and jl.get("keep_red_p") is not None:         # red now + classifier sure -> stays red
-            score = keep_red(score, p_cong, X["cur"].values, float(jl["keep_red_p"]))
+        if (reg is not None and jl.get("keep_red_p") is not None        # red now + classifier sure -> stays red
+                and src(jl.get("keep_red_source")) is not None):
+            score = keep_red(score, src(jl.get("keep_red_source")), X["cur"].values, float(jl["keep_red_p"]))
             info["keep_red"] = float(jl["keep_red_p"])
+            if jl.get("keep_red_source"):
+                info["keep_red_source"] = jl["keep_red_source"]
     else:                                        # 0/1: congested by the served score
         p_cong = (score >= cong).astype(float)
     return score, p_cong, info
@@ -109,9 +127,11 @@ def serve_scores(X, features, meta_target, cong, reg=None, cls=None, target_ts=N
 
 # "Why this forecast": TreeSHAP contributions of the regressor grouped into reasons people read
 REASON_GROUPS = {
-    "now": ["cur", "lag_1", "lag_2", "lag_3", "diff_1", "roll_mean_6", "roll_std_6", "roll_max_6", "obs_6"],
-    "usual": ["day_ago", "week_ago", "slot_hist_mean", "slot_hist_n"],
-    "neighbours": ["nb_mean", "nb_max", "nb_mean_lag_1"],
+    "now": ["cur", "lag_1", "lag_2", "lag_3", "diff_1", "roll_mean_6", "roll_std_6", "roll_max_6", "obs_6",
+            "hist_now", "dev_now", "dev_mean_6", "diff_3", "roll_mean_12", "roll_max_12"],
+    "usual": ["day_ago", "week_ago", "slot_hist_mean", "slot_hist_n", "prof_delta", "slot_jam_share",
+              "slot_red_share", "slot_hist_std", "dow_hist_mean"],
+    "neighbours": ["nb_mean", "nb_max", "nb_mean_lag_1", "nb_dev", "city_dev", "city_dev_lag2", "area_dev"],
     "time": ["hour_sin", "hour_cos", "dow", "is_weekend", "minutes_ahead", "holiday", "school_break", "event"],
     "road": ["highway", "dir", "oneway", "lanes", "length_m", "lat", "lon"],
     "weather": ["temp_c", "precip_1h", "snow_1h", "snow_6h", "snow_24h"],
@@ -174,7 +194,7 @@ def main(models: Path = MODELS):
     # empty future slots so the TARGET slot exists in the matrix: features (slot_hist_mean,
     # slot_hist_n) are then computed exactly as in training instead of coming out empty
     panel = extend(panel, max(meta["horizons"]))
-    hist = _slot_hist(panel.S, panel.slots)
+    hist = slot_stats(panel.S, panel.slots)
 
     long_set = max(meta["horizons"]) > max(SHORT_HORIZONS)
     rows, served, why = [], {}, []
@@ -182,7 +202,7 @@ def main(models: Path = MODELS):
         X = build_rows(panel, h, [t], with_target=False, hist=hist, unit_mask=mask)
         if not len(X):
             continue
-        use_reg, use_cls = choose(report, h)
+        use_reg, use_cls = choose(report, h, day_type(hi + timedelta(minutes=30 * h)))
         if long_set and not use_reg:            # beyond 2 h "as now" is far worse than the typical week:
             continue                            # write nothing, the map then shows the 3-week forecast
         use_cls = use_cls and str(h) in meta.get("thresholds", {}) and (models / f"xgb_cls_h{h}.json").exists()
@@ -190,11 +210,15 @@ def main(models: Path = MODELS):
         if use_reg:
             reg = xgb.XGBRegressor()
             reg.load_model(models / f"xgb_reg_h{h}.json")
+        red = None
         if use_cls:
             cls = xgb.XGBClassifier()
             cls.load_model(models / f"xgb_cls_h{h}.json")
+            if uses_red(cls) and (models / f"xgb_red_h{h}.json").exists():
+                red = xgb.XGBClassifier()
+                red.load_model(models / f"xgb_red_h{h}.json")
         score, p_cong, served[str(h)] = serve_scores(X, meta["features"], target, cong, reg, cls,
-                                                     target_ts=hi + timedelta(minutes=30 * h))
+                                                     target_ts=hi + timedelta(minutes=30 * h), red=red)
         lo = hi_b = np.full(len(X), np.nan)
         if (models / f"xgb_q_h{h}.json").exists():      # 90% interval (train_v2.fit_interval)
             qm = xgb.XGBRegressor()

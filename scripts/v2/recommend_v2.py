@@ -31,7 +31,7 @@ import xgboost as xgb
 
 from common import ROOT
 from db import connect
-from features_v2 import FEATURES, GOOD_SLOT_SHARE, _slot_hist, _sql, build_rows, extend, load_matrix
+from features_v2 import FEATURES, GOOD_SLOT_SHARE, _sql, build_rows, extend, load_matrix, slot_stats
 
 MODELS = ROOT / "models_v2"
 DAYS = 7
@@ -43,8 +43,10 @@ MAX_ROWS_PER_STREET = 400
 
 GROUPS = {
     "history": ["cur", "lag_1", "lag_2", "lag_3", "diff_1", "roll_mean_6", "roll_std_6", "roll_max_6",
-                "obs_6", "day_ago", "week_ago", "slot_hist_mean", "slot_hist_n"],
-    "neighbours": ["nb_mean", "nb_max", "nb_mean_lag_1"],
+                "obs_6", "day_ago", "week_ago", "slot_hist_mean", "slot_hist_n",
+                "hist_now", "dev_now", "dev_mean_6", "prof_delta", "slot_jam_share", "slot_red_share",
+                "slot_hist_std", "diff_3", "roll_mean_12", "roll_max_12", "dow_hist_mean"],
+    "neighbours": ["nb_mean", "nb_max", "nb_mean_lag_1", "nb_dev", "city_dev", "city_dev_lag2", "area_dev"],
     "time": ["hour_sin", "hour_cos", "dow", "is_weekend", "minutes_ahead", "holiday", "school_break", "event"],
     "road": ["highway", "dir", "oneway", "lanes", "length_m"],
     "location": ["lat", "lon"],   # shown, but not used to pick the type (place is not a cause)
@@ -63,6 +65,13 @@ FEATURE_RU = {
     "highway": "класс дороги", "dir": "направление", "oneway": "односторонняя", "lanes": "число полос",
     "length_m": "длина участка", "lat": "широта", "lon": "долгота", "temp_c": "температура",
     "precip_1h": "осадки", "snow_1h": "снег за час", "snow_6h": "снег за 6 ч", "snow_24h": "снег за сутки", "closed": "участок перекрыт", "nb_closed": "перекрыты соседние участки",
+    "hist_now": "типично сейчас", "dev_now": "отклонение от типичного сейчас", "dev_mean_6": "отклонение за 3 ч",
+    "nb_dev": "отклонение у соседей", "prof_delta": "типичное изменение к цели",
+    "city_dev": "необычность по городу", "city_dev_lag2": "необычность по городу 1 ч назад",
+    "area_dev": "необычность в районе (~2 км)", "slot_jam_share": "как часто пробка в это время",
+    "slot_red_share": "как часто красное в это время", "slot_hist_std": "разброс в это время",
+    "diff_3": "изменение за 1.5 ч", "roll_mean_12": "среднее за 6 ч", "roll_max_12": "максимум за 6 ч",
+    "dow_hist_mean": "в этот день недели 1-3 недели назад",
 }
 TYPES = {
     "traffic_light": ("🚦", "Координация светофоров на перекрёстках",
@@ -139,7 +148,7 @@ def main():
     have = np.flatnonzero((~np.isnan(S)).any(0))
     origins = have
     pe = extend(p, h)                            # last origins: target slot inside the matrix
-    hist = _slot_hist(pe.S, pe.slots)
+    hist = slot_stats(pe.S, pe.slots)
     X = build_rows(pe, h, origins.tolist(), with_target=False, hist=hist, unit_mask=mask)
     contrib = pd.DataFrame(np.zeros((0, len(feats))), columns=feats)
     if len(X):
@@ -173,7 +182,8 @@ def main():
             stot = sum(struct.values()) or 1.0
             st = {k: v / stot for k, v in struct.items()}
             typ = classify(st)
-            top_f = m.drop(GROUPS["history"] + GROUPS["location"]).idxmax()
+            # groups list candidate features the model may not use (e.g. dow_hist_mean): ignore missing ones
+            top_f = m.drop(GROUPS["history"] + GROUPS["location"], errors="ignore").idxmax()
             rec.update({"type": typ, "icon": TYPES[typ][0], "title": TYPES[typ][1], "description": TYPES[typ][2],
                         "shap_breakdown": {k: round(v / tot, 3) for k, v in full.items()},
                         "structural_breakdown": {k: round(v, 3) for k, v in st.items()},

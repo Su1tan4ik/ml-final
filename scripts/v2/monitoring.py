@@ -23,12 +23,13 @@ from datetime import date, datetime, timedelta, timezone
 
 from common import ROOT
 from db import connect
-from features_v2 import GOOD_SLOT_SHARE, SHORT_HORIZONS, good_slots_sql
+from features_v2 import DAY_HORIZONS, GOOD_SLOT_SHARE, SHORT_HORIZONS, good_slots_sql
 
 ALMATY = timezone(timedelta(hours=5))
 MAX_DAYS = 30
 ALERT_MIN_COVERAGE = 0.80
 SHORT_H = max(SHORT_HORIZONS)
+MAX_H = max(SHORT_HORIZONS + DAY_HORIZONS)        # longest forecast horizon, half-hours
 
 DDL = """CREATE TABLE IF NOT EXISTS live_quality (
     day date NOT NULL, h smallint NOT NULL, n integer NOT NULL,
@@ -86,6 +87,10 @@ def day_quality(conn, d: date) -> list[dict]:
           JOIN traffic_obs n ON n.ts = f.made_at AND n.edge_id = f.edge_id AND n.dir = f.dir
           {long_join}
           WHERE f.target_ts >= %(a)s AND f.target_ts < %(b)s
+            -- the same ranges on both traffic_obs sides: Postgres does not carry a range over the
+            -- join equality, and without them it hashed all ~94 M observations twice (09.12: 18 h)
+            AND o.ts >= %(a)s AND o.ts < %(b)s
+            AND n.ts >= %(a0)s AND n.ts < %(b)s AND f.made_at >= %(a0)s
             AND f.target_ts IN ({good_slots_sql(GOOD_SLOT_SHARE)}))
         SELECT j.h, count(*), avg(abs(fc - obs)), avg(abs(now - obs)),
           sum((fc >= 5.5 AND obs >= 5.5)::int), sum((fc >= 5.5 AND obs < 5.5)::int), sum((fc < 5.5 AND obs >= 5.5)::int),
@@ -102,7 +107,10 @@ def day_quality(conn, d: date) -> list[dict]:
             "naive_jam_tp", "naive_jam_fp", "naive_jam_fn", "red_tp", "red_fp", "red_fn",
             "naive_red_tp", "naive_red_fp", "naive_red_fn", "cov_n", "cov_in", "cov_jam_n", "cov_jam_in",
             "mae_long", "long_n"]
-    return [{"day": d, **dict(zip(cols, r))} for r in conn.execute(sql, {"a": a, "b": b}).fetchall()]
+    # parallel workers in the DB container hit /dev/shm (64 MB) on queries this size
+    conn.execute("SET max_parallel_workers_per_gather = 0")
+    a0 = a - timedelta(minutes=30 * (MAX_H + 1))       # earliest origin of a forecast for this day
+    return [{"day": d, **dict(zip(cols, r))} for r in conn.execute(sql, {"a": a, "b": b, "a0": a0}).fetchall()]
 
 
 def f1(tp, fp, fn):
