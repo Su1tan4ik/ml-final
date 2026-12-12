@@ -22,15 +22,53 @@ LOCK="$M/.train.lock"   # directory lock (mkdir is atomic; flock is missing on m
   echo "$OUT"
   echo "scrape exit $RC"
   "$PY" notify.py "$RC" "$(echo "$OUT" | tail -n 3)"   # Telegram on failure / recovery (no-op without TG_*)
-  # a city that is only gathering data (COLLECT_ONLY=1, e.g. Astana until it has 1-2 weeks): no models,
-  # forecasts, unusual jams or closures (that Telegram channel is Almaty's) — the scrape above is all
-  [ -n "$COLLECT_ONLY" ] && exit 0
+  # a city that is only gathering data (COLLECT_ONLY=1): no models, forecasts, unusual jams or
+  # closures (that Telegram channel is Almaty's) — the scrape above is all
+  [ "${COLLECT_ONLY:-0}" = 1 ] && exit 0
+  H=$(date -u -d '+5 hours' +%-H 2>/dev/null || date -u -v+5H +%-H)   # Kazakhstan time (UTC+5)
+  MIN=$(date -u +%-M)
+
+  # a city forecast with another city's short-term models (TRANSFER_FROM = that city's model folder;
+  # Astana with Almaty's until its own is better): transfer_v2 checks them on this city's data and
+  # serves each horizon only where it beats "as now" here. Re-checked at once without a model, then
+  # daily at 06:xx — after the source city's nightly retraining (03:00), on one more day of data.
+  # Next to it the city's OWN model (train_v2 --out models_v2/own, forecasts in schema "own"): at once
+  # without one, every 2 h while < 7 days of data, then daily at 03:xx; compare_models.py puts both
+  # on the same rows after each run (models_v2/compare.json -> the map's default model).
+  # No 3-week forecast, unusual jams or closures: they need weeks of this city's data, and the
+  # closures channel is Almaty's.
+  if [ -n "$TRANSFER_FROM" ]; then
+    O="$M/own"
+    OLOCK="$M/.own.lock"
+    compare() { [ -f "$M/meta.json" ] && [ -f "$O/meta.json" ] && { "$PY" compare_models.py; echo "compare exit $?"; }; }
+    if [ ! -f "$M/meta.json" ] || { [ "$H" -eq 6 ] && [ "$MIN" -lt 30 ]; }; then
+      mkdir -p "$M"
+      find "$LOCK" -maxdepth 0 -mmin +240 -exec rmdir {} \; 2>/dev/null
+      if mkdir "$LOCK" 2>/dev/null; then
+        echo "transfer: started in background"
+        ( "$PY" transfer_v2.py --src "$TRANSFER_FROM"; echo "transfer exit $?"; compare; rmdir "$LOCK" ) >> "$LOG" 2>&1 < /dev/null &
+      fi
+    fi
+    if [ ! -f "$O/meta.json" ] \
+       || { grep -q '"small_data": true' "$O/report.json" 2>/dev/null && [ $((H % 2)) -eq 0 ] && [ "$MIN" -lt 30 ]; } \
+       || { [ "$H" -eq 3 ] && [ "$MIN" -lt 30 ]; }; then
+      mkdir -p "$O"
+      find "$OLOCK" -maxdepth 0 -mmin +240 -exec rmdir {} \; 2>/dev/null
+      if mkdir "$OLOCK" 2>/dev/null; then
+        echo "train own: started in background"
+        # at most TRAIN_THREADS cores: the server is shared and the source city forecasts at the same time
+        ( OMP_NUM_THREADS=${TRAIN_THREADS:-16} "$PY" train_v2.py --days 28 --out "$O"; echo "train own exit $?"
+          compare; rmdir "$OLOCK" ) >> "$LOG" 2>&1 < /dev/null &
+      fi
+    fi
+    [ -f "$M/meta.json" ] && { "$PY" predict_v2.py; echo "predict exit $?"; }
+    [ -f "$O/meta.json" ] && { "$PY" predict_v2.py --models "$O" --schema own; echo "predict own exit $?"; }
+    exit 0
+  fi
 
   # retrain: no model yet -> now; < 7 days of data -> every 2 h; otherwise daily ~03:00 Almaty (UTC+5).
   # Runs in the BACKGROUND so a long training never delays the next scrape slot; the lock
   # keeps one training at a time, train_v2 swaps model files atomically for predict_v2.
-  H=$(date -u -d '+5 hours' +%-H 2>/dev/null || date -u -v+5H +%-H)
-  MIN=$(date -u +%-M)
   if [ ! -f "$M/meta.json" ] \
      || { grep -q '"small_data": true' "$M/report.json" 2>/dev/null && [ $((H % 2)) -eq 0 ] && [ "$MIN" -lt 30 ]; } \
      || { [ "$H" -eq 3 ] && [ "$MIN" -lt 30 ]; }; then

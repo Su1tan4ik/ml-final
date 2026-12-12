@@ -18,8 +18,11 @@ Endpoints:
   GET /api/eval              accuracy of stored forecasts vs what happened (forecast_long.py)
   GET /api/compare?street&at one street at one hour: observed vs every forecast made for it
   GET/POST /api/manual_checks                          manual comparison with 2GIS
-  GET /api/cities            cities on the map: collection span, whether forecasts exist
+  GET /api/cities            cities on the map: collection span, whether forecasts exist, their models
   ?city=<id>                 any endpoint: that city's database (city.CITIES; default Almaty)
+  ?model=own                 any endpoint: the city's own model (its forecasts in schema "own", its
+                             report in models_v2/own) instead of the default one (db.MODELS)
+  GET /api/model_compare     the city's two models on the same forecasts (compare_models.py)
 """
 from __future__ import annotations
 
@@ -35,7 +38,7 @@ from pydantic import BaseModel, Field
 
 from city import CITIES, CITY as DEFAULT_CITY
 from common import ROOT
-from db import connect, current_city, reset_city, use_city
+from db import MODELS as MODEL_SCHEMAS, connect, current_city, current_model, reset_city, reset_model, use_city, use_model
 from closures import ROUTING_MIN_CONF
 from features_v2 import GOOD_SLOT_SHARE, good_slots_sql
 
@@ -50,7 +53,8 @@ app = FastAPI(title="Kazakhstan city traffic V2")
 class CityMiddleware:
     """?city=<id> on any request -> connect() opens that city's database for the whole request
     (a context variable; FastAPI runs sync endpoints in worker threads with a copy of the context).
-    Pure ASGI, so the endpoint runs in the same context the variable was set in."""
+    Pure ASGI, so the endpoint runs in the same context the variable was set in.
+    ?model=own the same way: that model's forecast tables (db.use_model) and model folder."""
 
     def __init__(self, app):
         self.app = app
@@ -59,16 +63,21 @@ class CityMiddleware:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         from urllib.parse import parse_qs
-        city = (parse_qs(scope.get("query_string", b"").decode()).get("city") or [None])[0]
-        if city is not None and city not in CITIES:
-            body = json.dumps({"detail": f"unknown city {city!r}; known: {', '.join(CITIES)}"}).encode()
+        q = parse_qs(scope.get("query_string", b"").decode())
+        city = (q.get("city") or [None])[0]
+        model = (q.get("model") or [None])[0] or None          # "" = the default model
+        bad = (f"unknown city {city!r}; known: {', '.join(CITIES)}" if city is not None and city not in CITIES else
+               f"unknown model {model!r}; known: {', '.join(MODEL_SCHEMAS)}" if model is not None and model not in MODEL_SCHEMAS
+               else None)
+        if bad:
             await send({"type": "http.response.start", "status": 400,
                         "headers": [(b"content-type", b"application/json")]})
-            return await send({"type": "http.response.body", "body": body})
-        token = use_city(city)
+            return await send({"type": "http.response.body", "body": json.dumps({"detail": bad}).encode()})
+        token, mtoken = use_city(city), use_model(model)
         try:
             await self.app(scope, receive, send)
         finally:
+            reset_model(mtoken)
             reset_city(token)
 
 
@@ -447,11 +456,27 @@ def _q(sql, params=None):
         return [dict(zip(cols, r)) for r in cur.fetchall()]
 
 
-def _json_file(name):
-    if current_city() != DEFAULT_CITY:          # model files exist for the main city only (so far)
+def _models_dir(city: str) -> Path | None:
+    """Model folder of a city: MODELS for the API's own city, MODELS_DIR_<CITY> for another one (its
+    collector's models_v2 mounted read-only, see docker-compose.yml), None when it is not mounted."""
+    if city == DEFAULT_CITY:
+        return MODELS
+    d = os.environ.get(f"MODELS_DIR_{city.upper()}")
+    return Path(d) if d else None
+
+
+def _json_file(name, model: str | None = ""):
+    """A file of the current city's model folder: its default model, or models_v2/<model> for ?model=
+    (model="" = from the request; None = always the default model's folder, e.g. compare.json)."""
+    d = _models_dir(current_city())
+    model = current_model() if model == "" else model
+    if d and model:
+        d = d / model
+    f = d / name if d else None
+    try:
+        return json.load(open(f)) if f and f.exists() else None
+    except json.JSONDecodeError:                 # being rewritten this very moment: next request
         return None
-    f = MODELS / name
-    return json.load(open(f)) if f.exists() else None
 
 
 # last STATS_DAYS days, only slots whose scrape fetched >= GOOD_SLOT_SHARE of tiles
@@ -553,11 +578,26 @@ def cities():
             with connect(cid) as conn:
                 n, first, last = conn.execute(
                     "SELECT count(*), min(ts), max(ts) FROM scrape_run WHERE finished_at IS NOT NULL").fetchone()
-                fc = conn.execute("SELECT EXISTS (SELECT 1 FROM forecast)").fetchone()[0]
+                fc, lf, own_fc = conn.execute(
+                    "SELECT EXISTS (SELECT 1 FROM public.forecast), EXISTS (SELECT 1 FROM forecast_long_run), "
+                    "to_regclass('own.forecast') IS NOT NULL").fetchone()
         except Exception:  # noqa: BLE001 — no database for this city on this server
             continue
+        d = _models_dir(cid)
+        try:
+            meta = json.load(open(d / "meta.json")) if d and (d / "meta.json").exists() else {}
+            cmp = json.load(open(d / "compare.json")) if d and (d / "compare.json").exists() else {}
+        except json.JSONDecodeError:
+            meta, cmp = {}, {}
+        own = bool(own_fc and d and (d / "own" / "meta.json").exists())   # trained and has forecast
         out.append({"id": cid, "name": c["name"], "centre": list(c["centre"]), "bbox": list(c["bbox"]),
-                    "slots": n, "since": first, "last": last, "forecast": bool(fc), "default": cid == DEFAULT_CITY})
+                    "slots": n, "since": first, "last": last, "forecast": bool(fc), "long_forecast": bool(lf),
+                    # another city's models checked on this one (transfer_v2): which city they come from
+                    "model_from": meta.get("transfer_from_city"),
+                    # models to choose from on the map ("" = default, "own" = ?model=own) and the better one
+                    "models": ([""] if fc else []) + (["own"] if own else []),
+                    "default_model": "own" if cmp.get("default") == "own" and own else "",
+                    "default": cid == DEFAULT_CITY})
     return out
 
 
@@ -572,6 +612,15 @@ def collection():
 def report():
     return {"report": _json_file("report.json"), "meta": _json_file("meta.json"),
             "serving": _json_file("serving.json")}   # per horizon: model or naive forecast on the map
+
+
+@app.get("/api/model_compare")
+def model_compare():
+    """The city's transferred and own models on the same forecasts (compare_models.py)."""
+    r = _json_file("compare.json", model=None)
+    if r is None:
+        raise HTTPException(404, "no comparison yet (compare_models.py needs both models)")
+    return r
 
 
 @app.get("/api/recommendations")

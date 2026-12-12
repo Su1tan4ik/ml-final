@@ -8,6 +8,9 @@
 #
 # .env there: PG_USER, PG_PASSWORD (same as Almaty's), APP_UID, APP_GID; optional OWM_API_KEY.
 # COLLECT_ONLY=1: scrape + weather only (no models / forecasts / closures) until the city has data.
+# COLLECT_ONLY=0 + TRANSFER_FROM=/app/models_src: forecast with the source city's short-term models
+# (TRANSFER_SRC_DIR, Almaty's models_v2 by default, mounted read only), checked on this city's data by
+# transfer_v2.py and served per horizon only where they beat "as now" here (run_scrape.sh).
 services:
   collector:
     build: { context: ., dockerfile: deploy/v2.Dockerfile }
@@ -26,9 +29,11 @@ services:
       PG_USER: ${PG_USER:-traffic}
       PG_PASSWORD: ${PG_PASSWORD:-traffic_dev_only}
       OWM_API_KEY: ${OWM_API_KEY:-}
+      TRANSFER_FROM: ${TRANSFER_FROM:-}
     volumes:
       - ./data:/app/data
       - ./models_v2:/app/models_v2
+      - ${TRANSFER_SRC_DIR:-../almaty-traffic/models_v2}:/app/models_src:ro
     command: ["bash", "scrape_loop.sh"]
     networks: [almaty]
 

@@ -40,9 +40,12 @@ services:
       TG_CHAT_ID: ${TG_CHAT_ID:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}   # optional: closures read by Claude (closures_llm.py)
       MLFLOW_TRACKING_URI: http://mlflow:5000     # experiment log (train_v2.log_mlflow); missing server = skipped
-    volumes: &appvol
+      MODELS_DIR_ASTANA: /app/models_astana       # API: Astana's models (/api/report?city=astana)
+    volumes:
       - ./data:/app/data
       - ./models_v2:/app/models_v2
+      # another city's models, read only, for the API (its collector: deploy/city-collector.yml)
+      - ${ASTANA_DIR:-../astana-traffic}/models_v2:/app/models_astana:ro
     ports:
       - "${API_BIND:-127.0.0.1}:${API_PORT:-8002}:8002"
 
@@ -55,7 +58,9 @@ services:
     user: "${APP_UID:-1000}:${APP_GID:-1000}"
     depends_on: { db: { condition: service_healthy } }
     environment: *appenv
-    volumes: *appvol
+    volumes:
+      - ./data:/app/data
+      - ./models_v2:/app/models_v2
     command: ["bash", "scrape_loop.sh"]
 
   # experiment log: every nightly training -> params + metrics + report.json (UI: ssh -L 5001:localhost:5001)
