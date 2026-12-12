@@ -882,13 +882,19 @@ const HRU = { 1: '+30 мин', 2: '+60 мин', 4: '+120 мин' };
 async function loadModels() {
   const { report: r } = await api('/api/report');
   if (!r) { $('m-note').innerHTML = '<div class="note">Модель ещё не обучалась.</div>'; return; }
-  const D = r.data;
-  $('m-note').innerHTML = dataNote(D.slots_with_data, `Модель обучена ${local(r.trained_at)} на этих данных: признаки «сутки/неделю назад» и
+  const D = r.data, tr = r.transfer;
+  const src = tr && (CITY_NAMES[tr.source_city] || tr.source_city);
+  $('m-note').innerHTML = tr
+    ? `<div class="note">ℹ️ Своей модели у города пока нет. Здесь — модель <b>${esc(src)}</b> (обучена ${local(tr.source_trained_at)}
+        на данных ${esc(src)}) без дообучения, проверенная на данных этого города, которых она не видела: прогнозы с ${local(D.test_from)}
+        по ${local(D.to)}. На карту она идёт только для горизонтов, где точнее «как сейчас»; проверка повторяется каждое утро
+        на новых данных. Признаки «как обычно в это время» у города пока почти пустые — их заполнит первая неделя сбора.</div>`
+    : dataNote(D.slots_with_data, `Модель обучена ${local(r.trained_at)} на этих данных: признаки «сутки/неделю назад» и
     профиль по времени суток ещё пустые, тестовый период — последние ${Math.max(1, Math.round(D.slots * 0.2))} срезов.`);
   $('m-data').innerHTML =
-    stat('Срезов в обучении', D.slots_with_data, `${local(D.from)} — ${local(D.to)}`) +
+    stat(tr ? 'Срезов в проверке' : 'Срезов в обучении', D.slots_with_data, `${local(D.from)} — ${local(D.to)}`) +
     stat('Активных (участок, направление)', int(D.active_units), `из ${int(D.units)} наблюдавшихся`) +
-    stat('Тест с', local(D.test_from), 'разбиение по времени') +
+    stat(tr ? 'Проверка с' : 'Тест с', local(D.test_from), tr ? `модель обучена на ${esc(src)}` : 'разбиение по времени') +
     stat('Порог «пробки»', '≥ ' + r.congested_score, 'балл оранжевый и хуже');
   const hs = Object.keys(r.horizons);
   const cell = (x, base) => `<td class="n ${x != null && base != null ? (x < base ? 'better' : 'worse') : ''}">${fmt(x, 3)}</td>`;
@@ -909,7 +915,7 @@ async function loadModels() {
       return `<tr><td>${HRU[h] || h}</td><td class="n ${c.xgboost.f1 > c.naive_now.f1 ? 'better' : 'worse'}">${fmt(c.xgboost.f1, 3)}</td>
         <td class="n">${fmt(c.naive_now.f1, 3)}</td><td class="n">${fmt(c.xgboost.precision, 3)}</td><td class="n">${fmt(c.xgboost.recall, 3)}</td>
         <td class="n">${fmt(c.xgboost.roc_auc, 3)}</td><td class="n">${fmt(c.threshold, 3)}</td><td class="n">${fmt(c.xgboost.positive_rate * 100, 1)}%</td></tr>`; }).join('');
-  const h0 = hs[0], imp = Object.entries(r.horizons[h0].feature_gain_share);
+  const h0 = hs[0], imp = Object.entries(r.horizons[h0].feature_gain_share || {});
   $('m-fh').textContent = HRU[h0] || h0;
   chart('ch-imp', { type: 'bar', data: { labels: imp.map(e => e[0]), datasets: [{ label: 'доля gain', data: imp.map(e => +(e[1] * 100).toFixed(1)), backgroundColor: '#3d8bff' }] },
     options: { indexAxis: 'y', maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { title: { display: true, text: '%' } } } } });
@@ -975,6 +981,14 @@ async function loadColl() {
 // ---------------------------------------------------------------- city
 // tabs that need models / forecasts / the Almaty closures channel: hidden for a city that is only collecting
 const FORECAST_TABS = ['fc', 'check', 'closures', 'models', 'recs'];
+// ... and for a city forecast with another city's models (no 3-week forecast, nightly check, closures or
+// recommendations of its own yet): only the short-term forecast and the model check
+const TRANSFER_HIDDEN_TABS = ['check', 'closures', 'recs'];
+const CITY_NAMES = { almaty: 'Алматы', astana: 'Астана' };
+const hideTabs = tabs => {
+  tabs.forEach(t => { const b = document.querySelector(`header .tab[data-tab="${t}"]`); if (b) b.style.display = 'none'; });
+  if (tabs.includes((location.hash || '#map').slice(1))) show('map');
+};
 $('city').value = CITY;
 $('city').onchange = e => {
   const u = new URL(location.href);
@@ -987,18 +1001,48 @@ api('/api/cities').then(list => {
   list.forEach(c => sel.add(new Option(c.name + (c.forecast ? '' : ' · сбор'), c.id)));
   sel.value = CITY;
   CITY_INFO = list.find(c => c.id === CITY) || null;
-  if (!CITY_INFO || CITY_INFO.forecast) return;
-  FORECAST_TABS.forEach(t => { const b = document.querySelector(`header .tab[data-tab="${t}"]`); if (b) b.style.display = 'none'; });
-  if (FORECAST_TABS.includes((location.hash || '#map').slice(1))) show('map');
-  ['h-row', 'at-hint'].forEach(id => $(id).style.display = 'none');
-  ['show-cl', 'show-inc'].forEach(id => $(id).parentElement.style.display = 'none');
-  $('at').max = toLocalInput(new Date());
+  if (!CITY_INFO || CITY_INFO.default) return;
   const since = new Date(CITY_INFO.since).toLocaleDateString('ru-RU', { timeZone: 'Asia/Almaty' });
+  ['show-cl', 'show-inc'].forEach(id => $(id).parentElement.style.display = 'none');   // Almaty's channel / no check yet
+  if (CITY_INFO.forecast && !CITY_INFO.long_forecast) return transferCity(since);
+  if (CITY_INFO.forecast) return;
+  hideTabs(FORECAST_TABS);
+  ['h-row', 'at-hint'].forEach(id => $(id).style.display = 'none');
+  $('at').max = toLocalInput(new Date());
   $('city-note').innerHTML = `ℹ️ <b>${esc(CITY_INFO.name)}</b>: идёт сбор данных с ${since} — ${int(CITY_INFO.slots)} срезов
     (≈${fmt(CITY_INFO.slots / 48, 1)} дн.). Прогнозов пока нет: модель появится после 1–2 недель данных.
     На карте — что показывал Яндекс; прошлые часы — через «на дату».`;
   $('city-note').style.display = '';
 }).catch(e => console.error(e));
+
+// A city with short-term forecasts only (another city's models, transfer_v2): up to 2 h ahead, the
+// past compared with what we forecast for it; how the borrowed model did on this city's data.
+async function transferCity(since) {
+  hideTabs(TRANSFER_HIDDEN_TABS);
+  $('at-src').querySelector('option[value="long"]').remove();
+  let maxH = 4;
+  try { maxH = Math.max(...(await api('/api/horizons')).horizons); } catch (e) { /* keep 2 h */ }
+  $('at').max = toLocalInput(new Date(Date.now() + 30 * 60000 * maxH));
+  const src = CITY_NAMES[CITY_INFO.model_from] || CITY_INFO.model_from || 'другого города';
+  $('at-hint').textContent = `будущее: до ${hLabel(maxH).slice(1)} — модель ${src}, проверенная на данных этого города; прошлое — что было`;
+  let quality = '';
+  try {
+    const { report: r, serving: sv } = await api('/api/report');
+    const hs = Object.keys(r.horizons || {});
+    const gain = h => { const g = r.horizons[h].regression; return 100 * (1 - g.xgboost.mae / g.naive_now.mae); };
+    const served = h => sv && sv.horizons && sv.horizons[h] ? sv.horizons[h].score === 'xgboost' : gain(h) > 0;
+    const won = hs.filter(served), lost = hs.filter(h => !served(h));
+    quality = won.length
+      ? ` На данных ${esc(CITY_INFO.name)} (${local(r.data.test_from)} — ${local(r.data.to)}) она ошибается меньше, чем «как сейчас»:
+          ${won.map(h => `${hLabel(+h)} — на <b>${fmt(gain(h), 0)}%</b>`).join(', ')}.`
+        + (lost.length ? ` Для ${lost.map(h => hLabel(+h)).join(', ')} она не лучше — там на карте «как сейчас».` : '')
+      : ' На данных этого города она пока не лучше «как сейчас», поэтому на карте «как сейчас».';
+  } catch (e) { /* the note without numbers */ }
+  $('city-note').innerHTML = `ℹ️ <b>${esc(CITY_INFO.name)}</b>: сбор с ${since} — ${int(CITY_INFO.slots)} срезов
+    (≈${fmt(CITY_INFO.slots / 48, 1)} дн.). Прогноз до ${hLabel(maxH).slice(1)} — <b>модель ${esc(src)}</b> без дообучения.${quality}
+    Своя модель — после 1–2 недель данных; подробности на вкладке «Модели».`;
+  $('city-note').style.display = '';
+}
 
 // ---------------------------------------------------------------- start
 const start = (location.hash || '#map').slice(1);

@@ -675,6 +675,40 @@ def test_red_source_serving():
 
 
 
+def test_transfer():
+    """Another city's models (transfer_v2): checked on this city's panel, which they never saw; the
+    folder it writes is one predict_v2 serves (the city's own active units, meta naming the source)."""
+    import json
+    import transfer_v2
+    from predict_v2 import choose
+    src_p, city_p = synthetic_panel(seed=0), synthetic_panel(n_units=300, seed=5)
+    with tempfile.TemporaryDirectory() as d_src, tempfile.TemporaryDirectory() as d_out:
+        src, out = Path(d_src), Path(d_out)
+        run(src_p, [1, 2], out=src)
+        meta = json.load(open(src / "meta.json"))
+        active = transfer_v2.active_units(city_p.S)
+        assert 0 < active.sum() <= len(active)
+        hs, files = transfer_v2.evaluate(city_p, active, transfer_v2.slot_stats(city_p.S, city_p.slots), src, meta, [])
+        assert set(hs) == {"1", "2"}
+        for h, r in hs.items():
+            x, n = r["regression"]["xgboost"]["mae"], r["regression"]["naive_now"]["mae"]
+            assert x < n, f"h={h}: transferred model ({x}) should beat naive ({n}) on the same kind of rush hours"
+            assert f"xgb_reg_h{h}.json" in files[h]
+            assert r["rows"]["origins"] <= transfer_v2.EVAL_DAYS * 48
+        rep = transfer_v2.build_report(city_p, active, hs, meta, json.load(open(src / "report.json")), src,
+                                       "almaty", transfer_v2.EVAL_DAYS, [])
+        transfer_v2.save(out, src, "almaty", meta, rep, files, city_p.units, active)
+        m2 = json.load(open(out / "meta.json"))
+        assert m2["transfer_from_city"] == "almaty" and m2["horizons"] == [1, 2] and m2["features"] == meta["features"]
+        au = pd.read_csv(out / "active_units.csv")
+        assert len(au) == len(city_p.units) and au["active"].sum() == active.sum()
+        r2 = json.load(open(out / "report.json"))
+        assert all(choose(r2, h)[0] for h in (1, 2)), "served where it beat naive here"
+        assert not (out / ".staging").exists()
+        assert {f.name for f in out.glob("xgb_*")} == {n for v in files.values() for n in v}
+    print("ok: transferred models checked on another city's data; the folder predict_v2 serves")
+
+
 def test_city_param():
     """?city= picks that city's database for the whole request (sync endpoints run in worker
     threads); the default city keeps PG_DB; an unknown city is a 400 and nothing leaks after."""
@@ -692,11 +726,27 @@ def test_city_param():
     r = c.get("/api/_test_city?city=paris")
     assert r.status_code == 400 and "astana" in r.json()["detail"]
     assert db.current_city() == "almaty"
-    print("ok: ?city= -> that city's database per request; unknown city 400")
+    # model files: the API's own city from MODELS, another one only from its mounted folder
+    import json
+    with tempfile.TemporaryDirectory() as d:
+        json.dump({"transfer": {"source_city": "almaty"}}, open(Path(d) / "report.json", "w"))
+        old = os.environ.pop("MODELS_DIR_ASTANA", None)
+        try:
+            assert c.get("/api/report?city=astana").json()["report"] is None      # not mounted
+            os.environ["MODELS_DIR_ASTANA"] = d
+            assert c.get("/api/report?city=astana").json()["report"]["transfer"]["source_city"] == "almaty"
+            (Path(d) / "report.json").write_text('{"half-written')
+            assert c.get("/api/report?city=astana").json()["report"] is None      # mid-rewrite: no 500
+        finally:
+            os.environ.pop("MODELS_DIR_ASTANA", None)
+            if old is not None:
+                os.environ["MODELS_DIR_ASTANA"] = old
+    print("ok: ?city= -> that city's database per request; unknown city 400; its model files if mounted")
 
 
 if __name__ == "__main__" and "--db" not in __import__("sys").argv:
     test_city_param()
+    test_transfer()
     test_red_source_serving()
     test_no_leakage()
     test_serving_matches_training()

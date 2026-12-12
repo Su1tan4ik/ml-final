@@ -447,11 +447,22 @@ def _q(sql, params=None):
         return [dict(zip(cols, r)) for r in cur.fetchall()]
 
 
+def _models_dir(city: str) -> Path | None:
+    """Model folder of a city: MODELS for the API's own city, MODELS_DIR_<CITY> for another one (its
+    collector's models_v2 mounted read-only, see docker-compose.yml), None when it is not mounted."""
+    if city == DEFAULT_CITY:
+        return MODELS
+    d = os.environ.get(f"MODELS_DIR_{city.upper()}")
+    return Path(d) if d else None
+
+
 def _json_file(name):
-    if current_city() != DEFAULT_CITY:          # model files exist for the main city only (so far)
+    d = _models_dir(current_city())
+    f = d / name if d else None
+    try:
+        return json.load(open(f)) if f and f.exists() else None
+    except json.JSONDecodeError:                 # being rewritten this very moment: next request
         return None
-    f = MODELS / name
-    return json.load(open(f)) if f.exists() else None
 
 
 # last STATS_DAYS days, only slots whose scrape fetched >= GOOD_SLOT_SHARE of tiles
@@ -553,11 +564,20 @@ def cities():
             with connect(cid) as conn:
                 n, first, last = conn.execute(
                     "SELECT count(*), min(ts), max(ts) FROM scrape_run WHERE finished_at IS NOT NULL").fetchone()
-                fc = conn.execute("SELECT EXISTS (SELECT 1 FROM forecast)").fetchone()[0]
+                fc, lf = conn.execute("SELECT EXISTS (SELECT 1 FROM forecast), "
+                                      "EXISTS (SELECT 1 FROM forecast_long_run)").fetchone()
         except Exception:  # noqa: BLE001 — no database for this city on this server
             continue
+        d = _models_dir(cid)
+        try:
+            meta = json.load(open(d / "meta.json")) if d and (d / "meta.json").exists() else {}
+        except json.JSONDecodeError:
+            meta = {}
         out.append({"id": cid, "name": c["name"], "centre": list(c["centre"]), "bbox": list(c["bbox"]),
-                    "slots": n, "since": first, "last": last, "forecast": bool(fc), "default": cid == DEFAULT_CITY})
+                    "slots": n, "since": first, "last": last, "forecast": bool(fc), "long_forecast": bool(lf),
+                    # another city's models checked on this one (transfer_v2): which city they come from
+                    "model_from": meta.get("transfer_from_city"),
+                    "default": cid == DEFAULT_CITY})
     return out
 
 
