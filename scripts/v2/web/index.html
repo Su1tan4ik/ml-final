@@ -100,7 +100,7 @@
     <div class="muted" id="slot">загрузка…</div>
     <div style="margin-top:6px">Показать: <select id="h"><option value="0">сейчас</option></select></div>
     <div style="margin-top:6px">или на дату: <input type="datetime-local" id="at" step="3600"> <button id="at-clear" title="вернуться к «сейчас»">×</button></div>
-    <div class="muted" style="font-size:12px;margin-top:2px">будущее: до 2 ч — наша модель, дальше — прогноз на 3 недели (типичная неделя); прошлое — что было</div>
+    <div class="muted" style="font-size:12px;margin-top:2px">будущее: до 10 ч — наша модель (от того, что на дорогах сейчас), дальше — прогноз на 3 недели (типичная неделя); прошлое — что было</div>
     <div id="cmp-row" style="margin-top:6px;display:none">
       для прошедшего часа: <select id="at-src">
         <option value="obs">факт — что показывал Яндекс</option>
@@ -185,7 +185,7 @@
     <p class="muted" style="margin:0 0 8px">Считается каждую ночь по всем прогнозам прошедшего дня. Если модель стала хуже «как сейчас» или 90%-интервал покрыл меньше 80% — приходит уведомление.</p>
     <div class="grid g2">
       <div class="chart"><canvas id="ch-lq"></canvas></div>
-      <table id="lq"><thead><tr><th>За 7 дней</th><th class="n">MAE модель</th><th class="n">MAE «как сейчас»</th>
+      <table id="lq"><thead><tr><th>За 7 дней</th><th class="n">MAE модель</th><th class="n">MAE «как сейчас»</th><th class="n">MAE типичная неделя</th>
         <th class="n">F1 пробок: карта / классификатор / «как сейчас»</th><th class="n">F1 красного: карта / «как сейчас»</th>
         <th class="n">Интервал 90%: всего / в пробке</th></tr></thead><tbody></tbody></table>
     </div></div>
@@ -416,7 +416,7 @@ map.on('load', async () => {
                           'circle-stroke-color': '#ffffff', 'circle-stroke-width': 2 } });
   map.addLayer({ id: 'labels', type: 'raster', source: 'labels' });
   const hz = await api('/api/horizons');
-  hz.horizons.filter(h => h > 0).forEach(h => $('h').add(new Option(`прогноз +${30 * h} мин`, h)));
+  hz.horizons.filter(h => h > 0).forEach(h => $('h').add(new Option(`прогноз ${hLabel(h)}`, h)));
   $('h').onchange = () => { $('at').value = ''; loadTraffic(); if (pts.length === 2) drawRoute(); };
   const now = new Date();
   $('at').min = toLocalInput(new Date(now.getTime() - 14 * 86400000));
@@ -432,10 +432,13 @@ map.on('load', async () => {
   map.on('mouseleave', 'traffic', () => map.getCanvas().style.cursor = '');
 });
 
+// +30 мин … +90 мин, then hours: +2 ч, +3 ч … +10 ч (h = half-hour steps)
+function hLabel(h) { return 30 * h < 120 ? `+${30 * h} мин` : `+${String(h / 2).replace('.', ',')} ч`; }
+
 function compareText(fc) {
   const s = fc.source, m = fc.summary || {};
   const what = s.kind === 'short_forecast'
-    ? `прогноз на ${local(fc.ts)}, сделанный в ${hm(s.made_at)} (за ${30 * s.h} мин; на карте тогда был он)`
+    ? `прогноз на ${local(fc.ts)}, сделанный в ${hm(s.made_at)} (за ${hLabel(s.h).slice(1)}; на карте тогда был он)`
     : `прогноз на 3 недели на ${local(fc.ts)}, расчёт от ${s.made_on} (за ${fmt(s.days_ahead, 1)} дн.${s.backfill ? ', пересчитан задним числом' : ''})`;
   if (!fc.features.length) return `${what}<br>— такого прогноза в базе нет`;
   if (!m.n) return `${what} · ${int(fc.features.length)} участков<br>— факта на этот час нет`;
@@ -468,9 +471,9 @@ async function loadTraffic() {
   $('slot').innerHTML = !fc.ts ? 'нет данных в БД'
     : fc.summary ? compareText(fc)
     : src ? (src.kind === 'observed' ? `было: срез ${local(fc.ts)}`
-           : src.kind === 'short_forecast' ? `прогноз модели на ${local(fc.ts)} (сделан в ${hm(src.made_at)}, на ${30 * src.h} мин вперёд)`
+           : src.kind === 'short_forecast' ? `прогноз модели на ${local(fc.ts)} (сделан в ${hm(src.made_at)}, на ${hLabel(src.h).slice(1)} вперёд)`
            : `прогноз на ${local(fc.ts)} (типичная неделя, расчёт от ${src.made_on})`) + ` · ${int(fc.features.length)} участков`
-    : `срез: ${local(fc.ts)}${H() ? ` · прогноз +${30 * H()} мин` : ''} · ${int(fc.features.length)} участков`;
+    : `срез: ${local(fc.ts)}${H() ? ` · прогноз ${hLabel(H())}` : ''} · ${int(fc.features.length)} участков`;
   const when = at || new Date(new Date(fc.ts).getTime() + 30 * 60000 * (src ? 0 : H()));
   loadMapClosures(when);
   loadMapIncidents(at && !isPast(at) ? null : (at || new Date()));
@@ -744,12 +747,13 @@ async function loadLiveQuality() {
   let q;
   try { q = await api('/api/live_quality?days=30'); } catch (e) { return; }
   const pct = x => x == null ? '—' : `${fmt(100 * x, 0)}%`;
-  $('lq').querySelector('tbody').innerHTML = q.summary.map(r => `<tr><td>+${30 * r.h} мин</td>
-    <td class="n ${r.mae < r.mae_naive ? 'better' : 'worse'}">${fmt(r.mae, 3)}</td><td class="n">${fmt(r.mae_naive, 3)}</td>
+  $('lq').querySelector('tbody').innerHTML = q.summary.map(r => `<tr><td>${hLabel(r.h)}</td>
+    <td class="n ${r.mae < r.mae_naive && (r.mae_long == null || r.mae < r.mae_long) ? 'better' : 'worse'}">${fmt(r.mae, 3)}</td><td class="n">${fmt(r.mae_naive, 3)}</td>
+    <td class="n">${r.mae_long == null ? '—' : fmt(r.mae_long, 3)}</td>
     <td class="n">${fmt(r.f1_jam, 2)} / ${fmt(r.f1_jam_classifier, 2)} / ${fmt(r.f1_jam_naive, 2)}</td>
     <td class="n">${fmt(r.f1_red, 2)} / ${fmt(r.f1_red_naive, 2)}</td>
     <td class="n">${pct(r.coverage)} / ${pct(r.coverage_jammed_now)}</td></tr>`).join('')
-    || '<tr><td colspan="6" class="muted">Появится после первой ночной сверки.</td></tr>';
+    || '<tr><td colspan="7" class="muted">Появится после первой ночной сверки.</td></tr>';
   const days = [...new Set(q.daily.map(r => r.day))];
   const pick = (h, k) => days.map(d => (q.daily.find(r => r.day === d && r.h === h) || {})[k]);
   chart('ch-lq', { type: 'line', data: { labels: days, datasets: [

@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from features_v2 import (FEATURES, FREE, SLOT_HIST_DAYS, TARGET_ABSOLUTE, TARGET_RESIDUAL, Panel, _adjacency,
+from features_v2 import (FEATURES, FREE, SLOT_HIST_DAYS, TARGET_ABSOLUTE, TARGET_PROFILE, TARGET_RESIDUAL, Panel, _adjacency,
                          _slot_hist, build_rows, color_level, extend, jam_lift, model_score, naive_forecast)
 from train_v2 import run
 
@@ -59,7 +59,7 @@ def synthetic_panel(n_units=400, days=10, seed=0) -> Panel:
 def test_no_leakage():
     p = synthetic_panel(n_units=60, days=9)
     rng = np.random.default_rng(1)
-    for h in (1, 2, 4):
+    for h in (1, 2, 4, 12, 20):                      # 20 = 10 h, the longest "today" horizon
         for t in (60, 200, 300):
             a = build_rows(p, h, [t], with_target=False, hist=_slot_hist(p.S, p.slots))
             S2 = p.S.copy()
@@ -67,7 +67,7 @@ def test_no_leakage():
             p2 = Panel(S2, p.units, p.slots, p.weather, p.adj)
             b = build_rows(p2, h, [t], with_target=False, hist=_slot_hist(S2, p.slots))
             pd.testing.assert_frame_equal(a[FEATURES], b[FEATURES])
-    print("ok: features use only data up to the origin slot (h=1,2,4)")
+    print("ok: features use only data up to the origin slot (h=1,2,4 and 6 h, 10 h)")
 
 
 def test_serving_matches_training():
@@ -75,18 +75,18 @@ def test_serving_matches_training():
     matrix; after extend() its features must equal those training saw for the same moment."""
     p = synthetic_panel(n_units=60, days=10)
     T = p.S.shape[1]
-    for h in (1, 2, 4):
+    for h in (1, 2, 4, 12, 20):
         t = T - 1 - h                                    # target still inside the full panel
         ref = build_rows(p, h, [t], with_target=False, hist=_slot_hist(p.S, p.slots))
         now = Panel(p.S[:, :t + 1], p.units, p.slots[:t + 1], p.weather.iloc[:t + 1], p.adj)
-        live = extend(now, 4)                            # what predict_v2 does
+        live = extend(now, 20 if h > 4 else 4)           # what predict_v2 does: max horizon of the model set
         got = build_rows(live, h, [t], with_target=False, hist=_slot_hist(live.S, live.slots))
         pd.testing.assert_frame_equal(ref[FEATURES].reset_index(drop=True), got[FEATURES].reset_index(drop=True))
         assert got["slot_hist_mean"].notna().mean() > 0.5
         # the window bounds slot history: at most 5 weekdays / 2 weekend days in 7 days
         assert got["slot_hist_n"].max() <= 5
     assert SLOT_HIST_DAYS == 7
-    print("ok: live-forecast features == training features (h=1,2,4)")
+    print("ok: live-forecast features == training features (h=1,2,4 and 6 h, 10 h)")
 
 
 def test_serving_choice():
@@ -100,7 +100,46 @@ def test_serving_choice():
     assert choose(rep, 2) == (True, True)
     assert choose(rep, 4) == (True, False)
     assert choose(None, 1) == (False, False) and choose(rep, 8) == (False, False)
-    print("ok: model served only where it beats the naive forecast")
+    # beyond 2 h the alternative on the map is the typical week: the model must beat it too
+    mp = lambda x, n, pr: {**m(x, n), "time_profile": {"mae": pr}}
+    day = {"horizons": {"12": {"regression": mp(0.40, 0.60, 0.38), "classification": None},
+                        "14": {"regression": mp(0.36, 0.60, 0.38), "classification": None},
+                        "16": {"regression": m(0.36, 0.60), "classification": None}}}
+    assert choose(day, 12) == (False, False)     # beats "as now" but not the typical week
+    assert choose(day, 14) == (True, False)
+    assert choose(day, 16) == (False, False)     # no typical-week baseline in the report: not served
+    # with the stored 3-week forecast on the same test rows, that is the yardstick (what the map shows)
+    lf = lambda mp_, lng: {"long_forecast": {"mae": lng, "mae_map_same_rows": mp_, "n": 10_000}}
+    day["horizons"]["18"] = {"regression": {**mp(0.387, 0.63, 0.385), **lf(0.390, 0.394)}, "classification": None}
+    day["horizons"]["20"] = {"regression": {**mp(0.380, 0.63, 0.385), **lf(0.399, 0.394)}, "classification": None}
+    assert choose(day, 18) == (True, False)      # loses to "typical" but beats the 3-week forecast shown
+    assert choose(day, 20) == (False, False)
+    # with jam F1 in the report: up to +3% MAE for clearly better jams, like the short-term lifts
+    jf = lambda mp_, lng, jm, jl: {"long_forecast": {"mae": lng, "mae_map_same_rows": mp_, "jam_f1": jl,
+                                                     "jam_f1_map_same_rows": jm, "n": 10_000}}
+    for h, args, ok in ((6, (0.397, 0.388, 0.50, 0.34), True), (8, (0.406, 0.388, 0.50, 0.34), False),
+                        (10, (0.380, 0.388, 0.35, 0.34), False)):
+        day["horizons"][str(h)] = {"regression": {**mp(0.36, 0.6, 0.38), **jf(*args)}, "classification": None}
+        assert choose(day, h) == (ok, False), h
+    print("ok: model served only where it beats the naive forecast (beyond 2 h: what the map shows otherwise)")
+
+
+def test_long_forecast_baseline():
+    """The 3-week forecast as the map showed it: one run per Almaty day, from its start until local
+    midnight, hourly values spread over the half-hour slots."""
+    from train_v2 import fill_long
+    p = synthetic_panel(n_units=5, days=3)
+    L = np.full(p.S.shape, np.nan, dtype=np.float32)
+    start = p.slots[0] + pd.Timedelta(hours=20)          # 01:00 Almaty
+    u = p.units.iloc[[0, 3]]
+    scores = np.tile(100 * np.arange(1, 31, dtype=np.float32), (2, 1))   # hour k -> score k
+    fill_long(L, p, start, u["edge_id"].values, u["dir"].values, scores, 1)
+    j = int(np.where(p.slots == start + pd.Timedelta(hours=2, minutes=30))[0][0])
+    assert L[0, j] == 3.0 and L[3, j] == 3.0 and np.isnan(L[1, j])
+    day_end = (start + pd.Timedelta(hours=5)).normalize() + pd.Timedelta(days=1) - pd.Timedelta(hours=5)
+    assert np.isnan(L[:, p.slots < start]).all() and np.isnan(L[:, p.slots >= day_end]).all()
+    assert np.isfinite(L[0, (p.slots >= start) & (p.slots < day_end)]).all()
+    print("ok: 3-week forecast as shown on the map — its own Almaty day, hourly values per half-hour")
 
 
 def test_training():
@@ -122,10 +161,12 @@ def test_residual_score():
     np.testing.assert_allclose(naive_forecast(X), [3.0, 4.0, FREE, 9.4])
     np.testing.assert_allclose(model_score(Const(), X, ["cur"], TARGET_RESIDUAL), [3.5, 4.5, 2.0, 9.5])
     np.testing.assert_allclose(model_score(Const(), X, ["cur"], TARGET_ABSOLUTE), [FREE] * 4)
+    # hours ahead: change vs "typical for this time" (then now, then free)
+    np.testing.assert_allclose(model_score(Const(), X, ["cur"], TARGET_PROFILE), [5.5, 4.5, 2.0, 2.5])
     # predict_v2 reads models trained before the change (no "target" in meta.json) as absolute
     src = (Path(__file__).parent / "predict_v2.py").read_text()
     assert 'meta.get("target", TARGET_ABSOLUTE)' in src and 'attr("target")' in src
-    print("ok: residual score = naive + model output (clipped); old models stay absolute")
+    print("ok: residual score = naive (or typical, for hours ahead) + model output (clipped); old models stay absolute")
 
 
 def sticky_panel(n_units=3000, days=3, seed=11, p_change=0.3) -> Panel:
@@ -583,6 +624,7 @@ if __name__ == "__main__" and "--db" not in __import__("sys").argv:
     test_no_leakage()
     test_serving_matches_training()
     test_serving_choice()
+    test_long_forecast_baseline()
     test_training()
     test_residual_score()
     test_training_residual_vs_absolute()
