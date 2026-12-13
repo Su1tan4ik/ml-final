@@ -21,6 +21,8 @@ import argparse
 import json
 from datetime import date, datetime, timedelta, timezone
 
+import psycopg
+
 from common import ROOT
 from db import connect
 from features_v2 import DAY_HORIZONS, GOOD_SLOT_SHARE, SHORT_HORIZONS, good_slots_sql
@@ -28,6 +30,9 @@ from features_v2 import DAY_HORIZONS, GOOD_SLOT_SHARE, SHORT_HORIZONS, good_slot
 ALMATY = timezone(timedelta(hours=5))
 MAX_DAYS = 30
 ALERT_MIN_COVERAGE = 0.80
+QUERY_SETTINGS = ("max_parallel_workers_per_gather = 0", "work_mem = '256MB'", "enable_nestloop = off",
+                  "enable_mergejoin = off",
+                  "statement_timeout = '30min'")   # a bad plan fails the night's check instead of hanging for days
 SHORT_H = max(SHORT_HORIZONS)
 MAX_H = max(SHORT_HORIZONS + DAY_HORIZONS)        # longest forecast horizon, half-hours
 
@@ -107,8 +112,13 @@ def day_quality(conn, d: date) -> list[dict]:
             "naive_jam_tp", "naive_jam_fp", "naive_jam_fn", "red_tp", "red_fp", "red_fn",
             "naive_red_tp", "naive_red_fp", "naive_red_fn", "cov_n", "cov_in", "cov_jam_n", "cov_jam_in",
             "mae_long", "long_n"]
-    # parallel workers in the DB container hit /dev/shm (64 MB) on queries this size
-    conn.execute("SET max_parallel_workers_per_gather = 0")
+    # Plan settings for this query only (SET LOCAL ends with the transaction, run() commits per day).
+    # Postgres treats the 3-column joins forecast -> traffic_obs as independent and expects ~10^4 rows
+    # instead of ~1.4*10^7; it then picks nested loops / merge joins with sorts spilling to disk at the
+    # default 4 MB work_mem: 11.12 ran 41 h (BufFileRead) until cancelled. Hash joins only: 49 s.
+    # Parallel workers in the DB container hit /dev/shm (64 MB) on queries this size.
+    for setting in QUERY_SETTINGS:
+        conn.execute(f"SET LOCAL {setting}")
     a0 = a - timedelta(minutes=30 * (MAX_H + 1))       # earliest origin of a forecast for this day
     return [{"day": d, **dict(zip(cols, r))} for r in conn.execute(sql, {"a": a, "b": b, "a0": a0}).fetchall()]
 
@@ -123,10 +133,16 @@ def run(conn, today: date | None = None, days: list[date] | None = None, alert: 
     today = today or datetime.now(ALMATY).date()
     if days is None:
         done = {r[0] for r in conn.execute("SELECT DISTINCT day FROM live_quality").fetchall()}
+        conn.commit()   # do not hold a lock on live_quality while the days are computed
         days = [today - timedelta(days=k) for k in range(MAX_DAYS, 0, -1) if today - timedelta(days=k) not in done]
     new = []
     for d in days:
-        rows = day_quality(conn, d)
+        try:
+            rows = day_quality(conn, d)
+        except psycopg.Error as e:          # e.g. statement_timeout: skip the day, the next night retries it
+            conn.rollback()
+            print(f"  live quality {d} failed: {type(e).__name__}: {e}".rstrip())
+            continue
         if not rows:
             continue
         with conn.cursor() as cur:
