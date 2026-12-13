@@ -12,3 +12,4 @@ models_v2/
 
 # CatBoost training logs (experiments/)
 catboost_info/
+data/rail/raw/
