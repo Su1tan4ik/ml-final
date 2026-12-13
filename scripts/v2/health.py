@@ -32,6 +32,8 @@ TRAIN_AGE_H = (30, 54)              # nightly training
 LONG_QUERY_MIN = (60, 360)          # one database query running that long
 LOCK_AGE_H = (6, 24)                # lock dirs of background jobs (models_v2/.*.lock)
 DISK_FREE = (0.10, 0.05)            # share of the disk still free
+BACKUP_AGE_H = (26, 50)             # daily backup_db.sh (13:45)
+BACKUPS = ROOT / "data" / "v2" / "backups"
 NIGHTLY_DONE_HOUR = 8               # by 08:00 Almaty yesterday's live quality / today's 3-week run exist
 
 ORDER = {"ok": 0, "warn": 1, "fail": 2}
@@ -116,6 +118,17 @@ def checks(conn, models: Path | None = None, now: datetime | None = None) -> lis
         if locks:
             name, age = max(locks, key=lambda x: x[1])
             out.append(_check("locks", _level(age, *LOCK_AGE_H), f"{name} держится {age:.1f} ч"))
+
+    # only where backups are made (the server): data/v2/backups exists
+    if BACKUPS.exists():
+        dumps = sorted(BACKUPS.glob(f"{conn.info.dbname}-*.dump"), key=lambda p: p.stat().st_mtime)
+        if not dumps:
+            out.append(_check("backup", "fail", "бэкапов базы нет"))
+        else:
+            age = (now.timestamp() - dumps[-1].stat().st_mtime) / 3600
+            out.append(_check("backup", _level(age, *BACKUP_AGE_H),
+                              f"последний бэкап {dumps[-1].name}, {age:.0f} ч назад, "
+                              f"{dumps[-1].stat().st_size / 2**30:.1f} ГБ"))
 
     du = shutil.disk_usage(ROOT)
     free = du.free / du.total
