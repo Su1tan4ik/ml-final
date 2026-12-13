@@ -630,6 +630,16 @@ api('/api/summary').then(s => {
   $('status').textContent = s.last ? `последний срез ${local(s.last)} · ${s.slots} срезов` : '';
   window.SUMMARY = s;
 });
+// pipeline health (/api/health): a mark next to the status line only when something is wrong
+api('/api/health').then(h => {
+  if (h.status === 'ok') return;
+  const bad = h.checks.filter(c => c.status !== 'ok');
+  const el = document.createElement('span');
+  el.textContent = h.status === 'fail' ? ' · ❌ сбой' : ' · ⚠️ проверить';
+  el.title = bad.map(c => `${c.name}: ${c.detail}`).join('\n');
+  el.style.cursor = 'help';
+  $('status').appendChild(el);
+}).catch(() => {});
 
 // ---------------------------------------------------------------- DASHBOARD
 async function loadDash() {

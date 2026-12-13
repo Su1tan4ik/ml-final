@@ -29,6 +29,8 @@ services:
       PG_USER: ${PG_USER:-traffic}
       PG_PASSWORD: ${PG_PASSWORD:-traffic_dev_only}
       OWM_API_KEY: ${OWM_API_KEY:-}
+      TG_BOT_TOKEN: ${TG_BOT_TOKEN:-}     # optional: Telegram alerts (notify.py, health.py), same bot as Almaty
+      TG_CHAT_ID: ${TG_CHAT_ID:-}
       TRANSFER_FROM: ${TRANSFER_FROM:-}
     volumes:
       - ./data:/app/data

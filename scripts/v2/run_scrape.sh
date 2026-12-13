@@ -22,6 +22,9 @@ LOCK="$M/.train.lock"   # directory lock (mkdir is atomic; flock is missing on m
   echo "$OUT"
   echo "scrape exit $RC"
   "$PY" notify.py "$RC" "$(echo "$OUT" | tail -n 3)"   # Telegram on failure / recovery (no-op without TG_*)
+  # whole-pipeline health once an hour (stale forecasts, nightly jobs not done, a query stuck for
+  # hours): Telegram only when a check gets worse or all recover. Never blocks the slot.
+  [ "$(date -u +%-M)" -lt 30 ] && { timeout 60 "$PY" health.py --notify | grep -v "^ok"; true; }
   # a city that is only gathering data (COLLECT_ONLY=1): no models, forecasts, unusual jams or
   # closures (that Telegram channel is Almaty's) — the scrape above is all
   [ "${COLLECT_ONLY:-0}" = 1 ] && exit 0

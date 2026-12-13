@@ -34,6 +34,11 @@ def send(text: str) -> bool:
     token, chat = _env("TG_BOT_TOKEN"), _env("TG_CHAT_ID")
     if not (token and chat):
         return False
+    try:                                    # one bot for every city: say which one
+        from city import NAME
+        text = f"[{NAME}] {text}"
+    except (ImportError, SystemExit):
+        pass
     data = urllib.parse.urlencode({"chat_id": chat, "text": text[:4000]}).encode()
     try:
         with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage", data, timeout=10) as r:
