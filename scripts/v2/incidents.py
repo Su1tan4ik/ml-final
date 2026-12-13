@@ -9,7 +9,11 @@ Rule per (edge, direction) at the latest slot t:
   * above the upper end of the forecast's 90% interval (when there is one) by >= 0.25
   * red at about this time of day (+-30 min) on at most RECURRENT_DAYS of the previous 7 days
 Episodes: connected flagged edges (shared node), at least MIN_LENGTH_M of road.
-Stored in `incident`; a Telegram message per new episode (notify.send, no-op without TG_*).
+Stored in `incident` (all of them: the site shows them). Telegram only for CONFIRMED ones: the episode
+overlaps one of the previous slot (red for >= 30 min), is >= ALERT_MIN_LENGTH_M long and touches a
+major road, and was not already confirmed a slot earlier. Without that filter it was ~830 messages a
+day (7 days to 14.12): 98% of episodes are gone 30 min later - short red bits of Yandex on side
+streets, at night a single slow car; confirmed ones are ~3 a day.
 
     python incidents.py            # latest slot
     python incidents.py --ts 2026-12-01T13:00:00Z --dry-run
@@ -27,6 +31,8 @@ from db import connect
 RED, JUMP, MARGIN = 6.5, 2.5, 0.25
 RECURRENT_DAYS = 1
 MIN_LENGTH_M = 150
+ALERT_MIN_LENGTH_M = 500
+MAJOR = ("motorway", "trunk", "primary", "secondary")
 
 
 def flag_units(df: pd.DataFrame) -> np.ndarray:
@@ -81,9 +87,9 @@ def detect(conn, t: datetime) -> list[dict]:
     if flagged.empty:
         return []
     geo = pd.DataFrame(conn.execute("""
-        SELECT edge_id, source, target, length_m, name, ST_Y(ST_Centroid(geom)), ST_X(ST_Centroid(geom))
+        SELECT edge_id, source, target, length_m, name, ST_Y(ST_Centroid(geom)), ST_X(ST_Centroid(geom)), highway
         FROM road_edge WHERE edge_id = ANY(%s)""", (flagged["edge_id"].unique().tolist(),)).fetchall(),
-        columns=["edge_id", "source", "target", "length_m", "name", "lat", "lon"])
+        columns=["edge_id", "source", "target", "length_m", "name", "lat", "lon", "highway"])
     out = []
     for ids in episodes(geo):
         g, f = geo[geo["edge_id"].isin(ids)], flagged[flagged["edge_id"].isin(ids)]
@@ -93,7 +99,8 @@ def detect(conn, t: datetime) -> list[dict]:
         names = g["name"].dropna()
         out.append({"ts": t, "edge_ids": ids, "length_m": round(length), "street": names.mode().iat[0] if len(names) else None,
                     "lat": float(g["lat"].mean()), "lon": float(g["lon"].mean()),
-                    "obs": round(float(f["obs"].mean()), 2), "forecast": round(float(f["fc"].mean()), 2)})
+                    "obs": round(float(f["obs"].mean()), 2), "forecast": round(float(f["fc"].mean()), 2),
+                    "major": bool(g["highway"].fillna("").str.startswith(MAJOR).any())})
     return out
 
 
@@ -107,21 +114,37 @@ def main():
         found = detect(conn, t)
         print(f"unusual jams at {t:%Y-%m-%d %H:%M} UTC: {len(found)}"
               + "".join(f"\n  {e['street'] or '?'}: {e['length_m']} m, {e['obs']} vs forecast {e['forecast']}" for e in found))
-        if a.dry_run or not found:
+        if not found:
             return
         new = []
         with conn.cursor() as cur:
-            for e in found:
+            for e in ([] if a.dry_run else found):
                 cur.execute("""INSERT INTO incident (ts, edge_ids, length_m, street, lat, lon, obs, forecast)
                                VALUES (%(ts)s, %(edge_ids)s, %(length_m)s, %(street)s, %(lat)s, %(lon)s, %(obs)s, %(forecast)s)
                                ON CONFLICT (ts, edge_ids) DO NOTHING RETURNING id""", e)
                 if cur.fetchone():
                     new.append(e)
-    if new:
+        alert = confirmed(conn, t, found)
+    print(f"  confirmed (>= 30 min, >= {ALERT_MIN_LENGTH_M} m, major road): {len(alert)}")
+    if alert and not a.dry_run:
         from notify import send
         local = (t + timedelta(hours=5)).strftime("%H:%M")
-        send(f"⚠️ Необычная пробка ({local} Алматы):\n" + "\n".join(
-            f"• {e['street'] or 'участок'} — {e['length_m']} м, балл {e['obs']} при прогнозе {e['forecast']}" for e in new))
+        send(f"⚠️ Пробка держится больше 30 мин ({local} Алматы):\n" + "\n".join(
+            f"• {e['street'] or 'участок'} — {e['length_m']} м, балл {e['obs']} при прогнозе {e['forecast']}" for e in alert))
+
+
+def confirmed(conn, t: datetime, found: list[dict]) -> list[dict]:
+    """Episodes of slot t worth a message: long, on a major road, also flagged at t-30 min (so not a
+    one-slot flicker) and not at t-60 min (then it was already confirmed and sent a slot ago)."""
+    out = []
+    for e in found:
+        if e["length_m"] < ALERT_MIN_LENGTH_M or not e["major"]:
+            continue
+        seen = [conn.execute("SELECT EXISTS (SELECT 1 FROM incident WHERE ts = %s AND edge_ids && %s::int[])",
+                             (t - timedelta(minutes=m), e["edge_ids"])).fetchone()[0] for m in (30, 60)]
+        if seen[0] and not seen[1]:
+            out.append(e)
+    return out
 
 
 if __name__ == "__main__":
