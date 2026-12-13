@@ -1,0 +1,95 @@
+"""
+Intercity road network of Kazakhstan (motorway / trunk / primary / secondary from the same Geofabrik
+extract as network.py) for the truck option of the freight calculator: road distance between two points.
+
+    python roads.py build                 # pbf -> data/rail/raw/roads.npz (once, ~1 min)
+    python roads.py km 43.24 76.95 51.15 71.43
+"""
+from __future__ import annotations
+
+import argparse
+import time
+from functools import lru_cache
+
+import numpy as np
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components, dijkstra
+from scipy.spatial import cKDTree
+
+from network import PBF, RAW, _hav, _xy
+
+ROADS = RAW / "roads.npz"
+CLASSES = {"motorway", "trunk", "primary", "secondary", "motorway_link", "trunk_link", "primary_link",
+           "secondary_link"}
+
+
+def build() -> None:
+    import osmium
+    t = time.time()
+    ways = [[n.ref for n in o.nodes]
+            for o in osmium.FileProcessor(str(PBF), osmium.osm.WAY).with_filter(osmium.filter.KeyFilter("highway"))
+            if o.tags.get("highway") in CLASSES]
+    need = {n for w in ways for n in w}
+    coords = {o.id: (o.location.lat, o.location.lon)
+              for o in osmium.FileProcessor(str(PBF), osmium.osm.NODE) if o.id in need}
+    ids, src, dst = {}, [], []
+    for w in ways:
+        w = [n for n in w if n in coords]
+        for a, b in zip(w, w[1:]):
+            src.append(ids.setdefault(a, len(ids)))
+            dst.append(ids.setdefault(b, len(ids)))
+    lat = np.empty(len(ids))
+    lon = np.empty(len(ids))
+    for osm, i in ids.items():
+        lat[i], lon[i] = coords[osm]
+    src, dst = np.asarray(src), np.asarray(dst)
+    np.savez_compressed(ROADS, lat=lat, lon=lon, src=src, dst=dst)
+    print(f"{len(ways)} road ways, {len(ids)} nodes, {len(src)} segments -> {ROADS} in {time.time() - t:.0f} s")
+
+
+class Roads:
+    def __init__(self):
+        d = np.load(ROADS)
+        self.lat, self.lon, src, dst = d["lat"], d["lon"], d["src"], d["dst"]
+        km = _hav(self.lat[src], self.lon[src], self.lat[dst], self.lon[dst])
+        n = len(self.lat)
+        self.g = coo_matrix((np.r_[km, km], (np.r_[src, dst], np.r_[dst, src])), shape=(n, n)).tocsr()
+        _, lab = connected_components(self.g, directed=False)
+        keep = np.where(lab == np.bincount(lab).argmax())[0]
+        self.keep = keep
+        self.tree = cKDTree(_xy(self.lat[keep], self.lon[keep]))
+
+    def snap(self, lat: float, lon: float) -> tuple[int, float]:
+        d, k = self.tree.query(_xy([lat], [lon])[0])
+        return int(self.keep[k]), float(d)
+
+    def km(self, lat1, lon1, lat2, lon2) -> dict:
+        a, da = self.snap(lat1, lon1)
+        b, db = self.snap(lat2, lon2)
+        dist = dijkstra(self.g, indices=a)[b]
+        # the access to the main roads (city streets are not in the graph) counted as straight line x1.3
+        return {"km": round(float(dist + 1.3 * (da + db)), 1), "snap_km": round(da + db, 1),
+                "straight_km": round(float(_hav(lat1, lon1, lat2, lon2)), 1)}
+
+
+@lru_cache(maxsize=1)
+def roads() -> Roads:
+    if not ROADS.exists():
+        build()
+    return Roads()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["build", "km"])
+    ap.add_argument("coords", nargs="*", type=float)
+    a = ap.parse_args()
+    if a.cmd == "build":
+        build()
+        return
+    t = time.time()
+    print(roads().km(*a.coords), f"({time.time() - t:.1f} s)")
+
+
+if __name__ == "__main__":
+    main()
