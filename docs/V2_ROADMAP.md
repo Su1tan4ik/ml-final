@@ -748,6 +748,7 @@ OSM → граф (`build_graph.py`) → привязка пикселей z16 (`
 - **Живые цифры, которые теперь видны:**
   - 11.12 (Пт), модель против «как сейчас»: MAE 0.332 / 0.383 на 30 мин и 0.367 / 0.522 на 2 ч, F1 пробок 0.58 / 0.50;
   - 13.12 (Вс): на 1–1,5 ч F1 пробок на карте 0.36 / 0.33 — ниже «как сейчас» (0.39 / 0.34), хотя классификатор даёт 0.44 / 0.42. Подсветка в выходной, похоже, не включилась, посмотреть.
+
 ### Календарь каникул и праздников (14.12, ветка feat/calendar-2027, на сервере с 14.12)
 - **Файл** `data/v2/calendar.csv`.
   - Теперь хранится в гите: в `.gitignore` исключение `!data/v2/calendar.csv`.
@@ -771,6 +772,7 @@ OSM → граф (`build_graph.py`) → привязка пикселей z16 (`
   - Курбан айт: [uchet.kz](https://uchet.kz/news/vykhodnoy-na-kurbanayt-v-2027-godu-ne-perenositsya-pervyy-den-vypadet-na-voskresene-16-maya/);
   - проект приказа Минтруда: [nur.kz](https://www.nur.kz/society/2464494-subboty-mogut-stat-rabochimi-perenesti-dni-otdyha-v-iyule-i-dekabre-2027-goda-predlozhili-v-kazahstane/);
   - декабрь 2026: [zakon.kz](https://www.zakon.kz/pravo/6539182-skolko-dney-kazakhstantsy-otdokhnut-v-dekabre-2026-goda.html).
+
 ### Проверка здоровья всей системы (14.12, ветка feat/health-checks, на сервер ещё не выкачено)
 - **Зачем:** ночная сверка висела 41 ч (11–13.12), и два дня никто об этом не знал (разбор по книгам «Release It!» и DDIA: нет наблюдения за фоновыми задачами).
 - **`scripts/v2/health.py`:** дешёвые проверки, каждая — ok / warn / fail:
