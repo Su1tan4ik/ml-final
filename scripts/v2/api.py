@@ -608,6 +608,22 @@ def collection():
                  FROM scrape_run ORDER BY ts DESC LIMIT 2000""")
 
 
+@app.get("/api/health")
+def health():
+    """Pipeline health of the current city (health.py): fresh data and forecasts, nightly jobs ran,
+    nothing stuck in the database. Cached 60 s — the page header polls it."""
+    import time
+    import health as H
+    key = f"{current_city()}:health"
+    hit = _cache.get(key)
+    if hit and time.monotonic() - hit[0] < 60:
+        return hit[1]
+    with connect() as c:
+        val = H.summary(H.checks(c, _models_dir(current_city())))
+    _cache[key] = (time.monotonic(), val)
+    return val
+
+
 @app.get("/api/report")
 def report():
     return {"report": _json_file("report.json"), "meta": _json_file("meta.json"),
