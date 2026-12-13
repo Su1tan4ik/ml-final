@@ -89,6 +89,7 @@
   <button class="tab" data-tab="models">Модели</button>
   <button class="tab" data-tab="recs">Рекомендации</button>
   <button class="tab" data-tab="coll">Сбор данных</button>
+  <button class="tab" data-tab="rail">Грузы ЖД</button>
   <button class="tab" data-tab="arch">Архитектура</button>
   <div class="status" id="status"></div>
 </header>
@@ -281,6 +282,41 @@
       <th class="n">Участков</th><th class="n">Сек</th><th>Примечание</th></tr></thead><tbody></tbody></table></div>
 </section>
 
+<!-- ============================ RAIL FREIGHT ============================ -->
+<section id="tab-rail">
+  <h2>Грузы ЖД — как перевезти дешевле и быстрее</h2>
+  <p class="sub">Для юрлица: откуда, куда, сколько тонн и в каком месяце → варианты по железной дороге (повагонно,
+    в контейнерах, целым поездом) и фурами с оценкой цены и срока, плюс риски месяца. Сеть ЖД и дороги — из
+    OpenStreetMap, прогноз загрузки сети — ML-модель на помесячной статистике перевозок (ниже).</p>
+  <div class="note">ℹ️ Это <b>оценка</b>, а не тариф. Цена ЖД — по средней выручке КТЖ за тонно-км (точные ставки
+    зависят от класса груза и типа вагона и публично не выкладываются — точный расчёт в кабинете клиента КТЖ);
+    сроки ЖД — нормативные, реальные бывают дольше; подвоз до станции не учтён.</div>
+  <div class="card" style="display:flex;flex-wrap:wrap;gap:10px 14px;align-items:flex-end">
+    <label>Откуда<br><input id="rl-src" list="rl-st" value="Алматы-1" style="width:220px"></label>
+    <label>Куда<br><input id="rl-dst" list="rl-st" value="Астана-1" style="width:220px"></label>
+    <label>Тонн<br><input id="rl-t" type="number" min="1" step="1" value="120" style="width:100px"></label>
+    <label>Месяц<br><input id="rl-m" type="month"></label>
+    <label>Груз<br><select id="rl-c"><option value="general">общий</option><option value="grain">зерно</option>
+      <option value="coal">уголь</option><option value="metal">металл</option><option value="oil">нефтепродукты</option></select></label>
+    <button class="primary" id="rl-go">Рассчитать</button>
+    <span class="muted" id="rl-msg"></span>
+    <datalist id="rl-st"></datalist>
+  </div>
+  <div class="grid g2" style="margin-top:14px">
+    <div class="card"><h3 id="rl-title">Варианты</h3><table id="rl-opt"><thead><tr><th>Вариант</th><th class="n">Срок</th>
+      <th class="n">Цена (оценка)</th><th class="n">Диапазон</th><th></th></tr></thead><tbody></tbody></table>
+      <div id="rl-risks" style="margin-top:12px"></div>
+      <div class="muted" id="rl-ass" style="margin-top:10px;font-size:12px;line-height:1.5"></div></div>
+    <div class="card" style="padding:0;overflow:hidden;min-height:380px;position:relative"><div id="rl-map" style="position:absolute;inset:0"></div></div>
+  </div>
+  <div class="card" style="margin-top:14px">
+    <h3>Перевозки грузов по ЖД Казахстана: факт и прогноз на месяц</h3>
+    <div class="grid g4" id="rl-stats" style="margin-bottom:12px"></div>
+    <div class="chart" style="height:320px"><canvas id="ch-rail"></canvas></div>
+    <div class="muted" id="rl-foot" style="margin-top:8px;font-size:12px;line-height:1.5"></div>
+  </div>
+</section>
+
 <!-- ============================ ARCHITECTURE ============================ -->
 <section id="tab-arch">
   <h2>Архитектура V2</h2>
@@ -360,11 +396,12 @@ const dataNote = (slots, what) => {
 
 // ---------------------------------------------------------------- tabs
 const loaded = {};
-const loaders = { dash: loadDash, fc: loadFc, models: loadModels, recs: loadRecs, coll: loadColl, check: loadCheck, closures: loadClosures };
+const loaders = { dash: loadDash, fc: loadFc, models: loadModels, recs: loadRecs, coll: loadColl, check: loadCheck, closures: loadClosures, rail: loadRail };
 function show(tab) {
   document.querySelectorAll('header .tab').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
   document.querySelectorAll('main section').forEach(s => s.classList.toggle('on', s.id === 'tab-' + tab));
   if (tab === 'map') requestAnimationFrame(() => map.resize());
+  if (tab === 'rail' && RMAP) requestAnimationFrame(() => RMAP.resize());
   if (loaders[tab] && !loaded[tab]) { loaded[tab] = true; loaders[tab]().catch(e => { loaded[tab] = false; console.error(e); }); }
   history.replaceState(null, '', '#' + tab);
 }
@@ -1024,6 +1061,80 @@ async function loadColl() {
   $('c-table').querySelector('tbody').innerHTML = rows.slice(0, 96).map(r => `<tr><td>${local(r.ts)}</td><td class="n">${int(r.tiles_ok)}</td>
     <td class="n">${int(r.tiles_empty)}</td><td class="n">${int(r.tiles_err)}</td><td class="n">${int(r.rows_written)}</td>
     <td class="n">${+r.seconds > 0 ? r.seconds : '—'}</td><td class="muted">${esc(r.note || '')}</td></tr>`).join('');
+}
+
+// ---------------------------------------------------------------- RAIL FREIGHT
+let RMAP = null;
+const money = x => x >= 1e6 ? fmt(x / 1e6, 1) + ' млн ₸' : int(Math.round(x / 1000) * 1000) + ' ₸';
+const monthName = m => new Date(m + '-15').toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' });
+async function loadRail() {
+  const now = new Date(Date.now() + 5 * 3600000);
+  $('rl-m').value = now.toISOString().slice(0, 7);
+  api('/api/rail/stations').then(st => { $('rl-st').innerHTML = st.map(s => `<option value="${esc(s.name)}">`).join(''); })
+    .catch(() => { $('rl-msg').textContent = 'список станций не загрузился'; });
+  RMAP = new maplibregl.Map({ container: 'rl-map', center: [68, 48], zoom: 3.6,
+    style: { version: 8, sources: { base: { type: 'raster', tileSize: 256, maxzoom: 16, attribution: 'Tiles © Esri',
+      tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'] } },
+      layers: [{ id: 'base', type: 'raster', source: 'base' }] } });
+  RMAP.on('load', () => {
+    RMAP.addSource('route', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+    RMAP.addLayer({ id: 'route', type: 'line', source: 'route', paint: { 'line-color': '#3d8bff', 'line-width': 4 } });
+    calcRail();
+  });
+  $('rl-go').onclick = calcRail;
+  loadRailMonthly();
+}
+let railMarkers = [];
+async function calcRail() {
+  const q = new URLSearchParams({ src: $('rl-src').value.trim(), dst: $('rl-dst').value.trim(),
+    tonnes: $('rl-t').value || 1, month: $('rl-m').value, cargo: $('rl-c').value });
+  $('rl-msg').textContent = 'считаю…';
+  const r = await fetch('/api/rail/calc?' + q);
+  const d = await r.json();
+  if (!r.ok) { $('rl-msg').textContent = typeof d.detail === 'string' ? d.detail : 'проверьте поля формы'; return; }
+  $('rl-msg').textContent = '';
+  $('rl-title').textContent = `${d.from} → ${d.to}: ${int(d.tonnes)} т, ${monthName(d.month)}`;
+  $('rl-opt').querySelector('tbody').innerHTML = d.options.map(o => `<tr${o.mode === d.cheapest ? ' class="act"' : ''}>
+    <td>${esc(o.mode)}<div class="muted" style="font-size:12px">${int(Math.round(o.km))} км</div></td>
+    <td class="n">${o.days} дн.</td><td class="n"><b>${money(o.cost[1])}</b></td>
+    <td class="n muted">${money(o.cost[0])} … ${money(o.cost[2])}</td>
+    <td>${o.mode === d.cheapest ? '<span class="pill" style="background:#1f4d2b">дешевле</span> ' : ''}${o.mode === d.fastest ? '<span class="pill" style="background:#1d3a5f">быстрее</span>' : ''}</td></tr>`).join('');
+  $('rl-risks').innerHTML = d.risks.length ? d.risks.map(x => `<div style="margin:4px 0">⚠️ ${esc(x)}</div>`).join('')
+    : '<div class="muted">Особых рисков в этом месяце не видно.</div>';
+  $('rl-ass').innerHTML = `ЖД ${int(Math.round(d.rail_km))} км (электрифицировано ${Math.round(d.electrified_share * 100)}%), дорога ${int(Math.round(d.road_km))} км.<br>`
+    + d.assumptions.map(x => '• ' + esc(x)).join('<br>');
+  const line = d.path.map(([la, lo]) => [lo, la]);
+  RMAP.getSource('route').setData({ type: 'Feature', geometry: { type: 'LineString', coordinates: line } });
+  railMarkers.forEach(m => m.remove());
+  railMarkers = [line[0], line[line.length - 1]].map((c, i) => new maplibregl.Marker({ color: i ? '#e74c3c' : '#2ecc71' }).setLngLat(c).addTo(RMAP));
+  const b = line.reduce((bb, c) => bb.extend(c), new maplibregl.LngLatBounds(line[0], line[0]));
+  RMAP.fitBounds(b, { padding: 40, maxZoom: 9 });
+}
+async function loadRailMonthly() {
+  const d = await api('/api/rail/monthly');
+  const h = d.history, fc = d.forecast ? d.forecast.months : [];
+  const labels = h.map(r => r.month).concat(fc.map(f => f.month));
+  const n = h.length, pad = a => Array(n).fill(null).concat(a);
+  const last = h[n - 1];
+  const bt = d.backtest;
+  $('rl-stats').innerHTML = (fc[0] ? stat('Прогноз на ' + monthName(fc[0].month), int(Math.round(fc[0].forecast)) + ' тыс. т',
+      `90%: ${int(Math.round(fc[0].lo90))} … ${int(Math.round(fc[0].hi90))}`) : '')
+    + stat('Последний факт', int(Math.round(last.tonnes_kt)) + ' тыс. т', monthName(last.month))
+    + (bt ? stat('Ошибка модели на 1 мес.', fmt(bt.all[bt.best].mape, 1) + '%', `«как в прошлом месяце» — ${fmt(bt.all.naive.mape, 1)}%`)
+          + stat('90%-интервал', bt.interval90.coverage_2025_on != null ? Math.round(bt.interval90.coverage_2025_on * 100) + '%' : '—',
+                 'месяцев попало в интервал с 2025 г.') : '');
+  chart('ch-rail', { type: 'line', data: { labels, datasets: [
+      { label: 'факт, тыс. т', data: h.map(r => r.tonnes_kt), borderColor: '#9aa0a6', pointRadius: 0, borderWidth: 2,
+        segment: { borderColor: c => h[c.p1DataIndex] && h[c.p1DataIndex].new_method ? '#e6e6e6' : '#9aa0a6' } },
+      { label: 'прогноз', data: pad(fc.map(f => f.forecast)), borderColor: '#3d8bff', pointRadius: 3, borderWidth: 2 },
+      { label: '90%-интервал', data: pad(fc.map(f => f.hi90)), borderColor: 'transparent', backgroundColor: 'rgba(61,139,255,.18)', pointRadius: 0, fill: '+1' },
+      { label: '', data: pad(fc.map(f => f.lo90)), borderColor: 'transparent', pointRadius: 0, fill: false }] },
+    options: { responsive: true, maintainAspectRatio: false, interaction: { mode: 'index', intersect: false },
+      plugins: { legend: { labels: { filter: i => i.text } } }, scales: { y: { title: { display: true, text: 'тыс. тонн в месяц' } } } } });
+  $('rl-foot').innerHTML = 'Источник: Бюро национальной статистики (stat.gov.kz), «Перевезено грузов» железнодорожным транспортом, '
+    + 'по месяцам. С 2025 г. статистика не учитывает порожние вагоны — уровень ниже на 15–25%; модель прогнозирует изменение к прошлому '
+    + 'месяцу, поэтому смена методики — один скачок, а не ложный обвал. '
+    + (bt ? `Модель: ${bt.best}, проверка на ${bt.months} месяцах ${bt.from} … ${bt.to}, каждый прогноз — только по данным до него.` : '');
 }
 
 // ---------------------------------------------------------------- city

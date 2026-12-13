@@ -9,6 +9,7 @@ RUN pip install -r requirements-v2.txt
 COPY scraper/config.py scraper/
 COPY db/schema_003.sql db/
 COPY scripts/v2/ scripts/v2/
+COPY scripts/rail/ scripts/rail/
 RUN useradd -m app && mkdir -p data models_v2 && chown -R app /app
 USER app
 WORKDIR /app/scripts/v2

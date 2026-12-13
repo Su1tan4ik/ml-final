@@ -601,6 +601,59 @@ def cities():
     return out
 
 
+# ---------------------------------------------------------------- rail freight (teacher's task, scripts/rail)
+# Country-wide, not per city: the ?city= of the page is ignored. Network graphs are built once per process
+# (~1 s) from data/rail/raw/ (OSM extract, see scripts/rail/network.py); the monthly forecast is read from
+# data/rail/*.json written by scripts/rail/rail_monthly.py.
+RAIL_DIR = ROOT / "scripts" / "rail"
+RAIL_DATA = ROOT / "data" / "rail"
+
+
+def _rail():
+    import sys
+    if str(RAIL_DIR) not in sys.path:
+        sys.path.insert(0, str(RAIL_DIR))
+    import calculator
+    import network
+    return network, calculator
+
+
+@app.get("/api/rail/stations")
+def rail_stations():
+    network, _ = _rail()
+    try:
+        net = network.network()
+    except FileNotFoundError:
+        raise HTTPException(503, "сеть ЖД не загружена: scripts/rail/network.py fetch")
+    return sorted(({"name": s.name, "lat": round(s.lat, 5), "lon": round(s.lon, 5)} for s in net.stations.values()),
+                  key=lambda s: s["name"])
+
+
+@app.get("/api/rail/calc")
+def rail_calc(src: str, dst: str, tonnes: float = Query(65, gt=0, le=1_000_000),
+              month: str = Query(None, pattern=r"^\d{4}-\d{2}$"), cargo: str = "general"):
+    _, calculator = _rail()
+    month = month or datetime.now(timezone(timedelta(hours=5))).strftime("%Y-%m")
+    try:
+        return calculator.options(src, dst, tonnes, month, cargo)
+    except (KeyError, ValueError) as e:
+        raise HTTPException(400, str(e).strip("'\""))
+
+
+@app.get("/api/rail/monthly")
+def rail_monthly():
+    import csv
+    f = RAIL_DATA / "rail_monthly.csv"
+    if not f.exists():
+        raise HTTPException(503, "нет данных: scripts/rail/rail_monthly.py fetch")
+    rows = [{"month": r["month"], "tonnes_kt": float(r["tonnes_kt"]) if r["tonnes_kt"] else None,
+             "new_method": r["new_method"] == "1"} for r in csv.DictReader(open(f))]
+    read = lambda n: json.loads((RAIL_DATA / n).read_text()) if (RAIL_DATA / n).exists() else None  # noqa: E731
+    fc = next((t for t in read("forecast.json") or [] if t["target"] == "tonnes_kt"), None)
+    bt = next((t for t in read("backtest.json") or [] if t["target"] == "tonnes_kt"), None)
+    return {"history": rows[-72:], "forecast": fc, "backtest": bt}
+
+
 @app.get("/api/collection")
 def collection():
     return _q("""SELECT ts, tiles_total, tiles_ok, tiles_empty, tiles_err, rows_written, note,
