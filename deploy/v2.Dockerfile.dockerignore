@@ -3,4 +3,6 @@
 !scraper/config.py
 !db/schema_003.sql
 !scripts/v2/
+!scripts/rail/
 scripts/v2/__pycache__
+scripts/rail/__pycache__
