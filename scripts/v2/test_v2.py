@@ -507,6 +507,37 @@ def test_orange_keep_red_and_groups():
     print("ok: orange lift / keep red in serving; per-group conformal offsets (from peak or target time)")
 
 
+def test_orange_per_group():
+    """Orange lift threshold per group: chosen under the jam-share cap, served by the target time."""
+    import json
+    from predict_v2 import serve_scores
+    from train_v2 import choose_orange
+    # 10 jams among 100 rows; p ranks them first but a low threshold also lifts 15 free rows
+    y = np.r_[np.full(10, 7.0), np.full(90, 2.0)]
+    p = np.r_[np.full(10, 0.7), np.full(15, 0.32), np.full(75, 0.05)]
+    score = np.full(100, 2.0)
+    assert choose_orange(y, score, p, 0.25) == 0.35            # 0.25 / 0.3 draw 2.5x the jams; 0.35 exact
+    p2 = np.r_[np.full(10, 0.9), np.full(30, 0.9), np.full(60, 0.05)]            # cap never met:
+    assert choose_orange(y, score, p2, 0.25) == 0.25                               # best F1 (all equal: first)
+    X = pd.DataFrame({"cur": [2.0, 2.0], "slot_hist_mean": [2.0, 2.0]})
+    jl = {"jam_lift": json.dumps({"peak_hours": [8], "peak": None, "offpeak": None, "orange_threshold": 0.25,
+                                  "orange_thresholds": {"peak": 0.4, "offpeak": 0.25}})}
+    reg = _FakeReg(0.0, {"target": TARGET_RESIDUAL})
+    s, _, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, reg, _FakeCls([0.3, 0.5], jl),
+                              target_ts=pd.Timestamp("2026-12-02 03:00", tz="UTC"))       # 08:00 Wed: peak
+    np.testing.assert_allclose(s, [2.0, 5.5])
+    assert info["orange_lift"] == 0.4
+    s, _, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, reg, _FakeCls([0.3, 0.5], jl),
+                              target_ts=pd.Timestamp("2026-12-02 08:00", tz="UTC"))       # 13:00: off-peak
+    np.testing.assert_allclose(s, [5.5, 5.5])
+    assert info["orange_lift"] == 0.25
+    old = {"jam_lift": json.dumps({"peak_hours": [8], "orange_threshold": 0.25})}     # models before 14.12
+    s, _, info = serve_scores(X, ["cur"], TARGET_ABSOLUTE, 5.5, reg, _FakeCls([0.3, 0.5], old),
+                              target_ts=pd.Timestamp("2026-12-02 03:00", tz="UTC"))
+    assert info["orange_lift"] == 0.25
+    print("ok: orange lift threshold per group (peak 0.4 / off-peak 0.25), old single-threshold models still served")
+
+
 def test_bootstrap_ci():
     """Block bootstrap over forecast moments: a clearly better model gets a CI above zero."""
     from train_v2 import bootstrap_ci
@@ -821,6 +852,7 @@ if __name__ == "__main__" and "--db" not in __import__("sys").argv:
     test_closures_llm_mapping()
     test_long_correction_applies_48h()
     test_orange_keep_red_and_groups()
+    test_orange_per_group()
     test_bootstrap_ci()
     test_reasons()
     test_calendar()

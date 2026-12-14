@@ -83,6 +83,10 @@ LIFT_MIN_RED_F1_GAIN = 0.02       # and must find red (jam) segments noticeably 
 PEAK_FACTOR = 1.5                 # peak hours: weekday hours with >= 1.5x the usual share of red segments
 LIFT_RED_RATE_CAP = 0.75          # on validation: at most 75% of the observed red share — margin for a
                                   # busier test / live period, where the classifier is confident more often
+# Orange lift per group: live 11.12 / 14.12 in weekday peak hours one threshold drew 1.28-1.35x the
+# observed jams at the same F1 as 0.35 (1.00-1.08x); the peak and the rest get their own threshold
+ORANGE_THRESHOLDS = [0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6]
+ORANGE_JAM_RATE_CAP = 1.1         # on validation: at most 1.1x the observed jam share of the group
 MIN_CLOSURES_FOR_FEATURE = 5      # closure features join the model once the train period has this many
 
 
@@ -294,7 +298,9 @@ def _lift_note(j):
         return ""
     plain, lifted = j["test"]["plain"], j["test"]["final"]
     g = " ".join(f"{k}={v['threshold']}->{v['level']}{'' if v['serve'] else '(off)'}" for k, v in j["groups"].items())
-    out = (f" | map: red lift={j['serve']} [{g}] orange={j['orange']['serve']} keep_red={j['keep_red']['p'] if j['keep_red']['serve'] else 'off'}"
+    og = j["orange"].get("groups") or {}
+    out = (f" | map: red lift={j['serve']} [{g}] orange={j['orange']['serve']}"
+           f"{' ' + '/'.join(f'{k}={v}' for k, v in og.items()) if og else ''} keep_red={j['keep_red']['p'] if j['keep_red']['serve'] else 'off'}"
            f": jam F1 {plain['jam_f1']} -> {lifted['jam_f1']} (jams {plain['jam_forecast']} -> {lifted['jam_forecast']}, "
            f"observed {plain['jam_observed']}), colour {plain['same_color']} -> {lifted['same_color']}, "
            f"red {plain['red_forecast']} -> {lifted['red_forecast']} (observed {plain['red_observed']}), "
@@ -358,6 +364,18 @@ def choose_jam_lift(y_val, score_val, p_val, thresholds=LIFT_THRESHOLDS):
                     and m["red_f1"] > best_f1):
                 best, best_f1 = (t, level), m["red_f1"]
     return best
+
+
+def choose_orange(y_val, score_val, p_val, thr: float) -> float:
+    """Orange-lift threshold for one group (peak / off-peak): the best validation jam F1 among the
+    classifier's own F1 threshold and the higher ORANGE_THRESHOLDS that keep the jam share at most
+    ORANGE_JAM_RATE_CAP x observed; if none does, simply the best jam F1 (a high threshold must not
+    switch the jams off)."""
+    cands = [thr] + [t for t in ORANGE_THRESHOLDS if t > thr]
+    ms = [map_metrics(y_val, orange_lift(score_val, p_val, t)) for t in cands]
+    ok = [i for i, m in enumerate(ms) if m["jam_forecast"] <= ORANGE_JAM_RATE_CAP * m["jam_observed"]]
+    i = max(ok or range(len(cands)), key=lambda k: ms[k]["jam_f1"])
+    return float(cands[i])
 
 
 def fit_regressor(fit, val, target, objective=OBJECTIVE, feats=FEATURES):
@@ -569,8 +587,12 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
                      and lifted["same_color"] >= plain["same_color"] - LIFT_MAX_COLOR_LOSS)
             if not serve:
                 lifted, lifted_score, lifted_val = plain, pred.copy(), pred_val.copy()
-            # 2. orange lift by the classifier's own threshold
-            o_test, o_val = orange_lift(lifted_score, pt, thr), orange_lift(lifted_val, pv, thr)
+            # 2. orange lift: threshold per group (peak / off-peak), chosen on validation
+            othr, o_test, o_val = {}, lifted_score.copy(), lifted_val.copy()
+            for g, mv, mt in (("peak", pk_val, pk_test), ("offpeak", ~pk_val, ~pk_test)):
+                othr[g] = choose_orange(yv[mv], lifted_val[mv], pv[mv], thr) if mv.sum() >= 1000 else thr
+                o_test[mt] = orange_lift(lifted_score[mt], pt[mt], othr[g])
+                o_val[mv] = orange_lift(lifted_val[mv], pv[mv], othr[g])
             orange = map_metrics(y, o_test)
             orange_ok = (orange["jam_f1"] >= lifted["jam_f1"] + LIFT_MIN_RED_F1_GAIN and orange["mae"] < naive_mae
                          and orange["mae"] <= plain["mae"] * (1 + LIFT_MAX_MAE_LOSS + 0.01))
@@ -591,10 +613,14 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
             served_m = kr if keep_ok else orange
             served_test = keep_red(o_test, kt, test["cur"].values, kp) if keep_ok else o_test
             res_h["jam_lift"] = {"peak_hours": peak_hours, "groups": groups, "serve": bool(serve),
-                                 "orange": {"threshold": thr, "serve": bool(orange_ok)},
+                                 "orange": {"threshold": thr, "groups": othr, "serve": bool(orange_ok)},
                                  "keep_red": {"p": kp, "source": ksrc, "serve": bool(keep_ok)},
                                  "test": {"plain": plain, "lifted": lifted, "orange": orange, "keep_red": kr,
-                                          "final": served_m, "naive_now": map_metrics(y, naive), "by_group": by_group}}
+                                          "final": served_m, "naive_now": map_metrics(y, naive), "by_group": by_group,
+                                          # what the map shows, peak vs the rest (jam share vs observed)
+                                          "final_by_group": {g: map_metrics(y[mt], served_test[mt])
+                                                             for g, mt in (("peak", pk_test), ("offpeak", ~pk_test))
+                                                             if mt.sum() >= 1000}}}
             used_red = (serve and any(v["serve"] and v["source"] == "red" for v in groups.values())
                         or keep_ok and ksrc == "red")
             if serve or orange_ok or keep_ok:   # travels with the classifier file (race-free, like the target)
@@ -603,6 +629,7 @@ def run(panel, horizons, max_train_rows=MAX_TRAIN_ROWS, out=OUT, target=TARGET_R
                     **{g: ({"threshold": v["threshold"], "level": v["level"], "source": v["source"]}
                            if serve and v["serve"] else None) for g, v in groups.items()},
                     "orange_threshold": thr if orange_ok else None,
+                    "orange_thresholds": othr if orange_ok else None,
                     "keep_red_p": kp if keep_ok else None,
                     "keep_red_source": ksrc if keep_ok else None}))
             if used_red:                          # before the jam classifier that names it: a forecast never

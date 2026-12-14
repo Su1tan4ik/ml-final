@@ -116,8 +116,9 @@ def serve_scores(X, features, meta_target, cong, reg=None, cls=None, target_ts=N
             score = jam_lift(score, src(params.get("source")), params["threshold"], params["level"])
             info["jam_lift"] = {**params, "group": group}
         if reg is not None and jl.get("orange_threshold") is not None:   # classifier "jam" -> at least orange
-            score = orange_lift(score, p_cong, float(jl["orange_threshold"]))
-            info["orange_lift"] = float(jl["orange_threshold"])
+            ot = float((jl.get("orange_thresholds") or {}).get(group, jl["orange_threshold"]))   # per group since 14.12
+            score = orange_lift(score, p_cong, ot)
+            info["orange_lift"] = ot
         if (reg is not None and jl.get("keep_red_p") is not None        # red now + classifier sure -> stays red
                 and src(jl.get("keep_red_source")) is not None):
             score = keep_red(score, src(jl.get("keep_red_source")), X["cur"].values, float(jl["keep_red_p"]))
