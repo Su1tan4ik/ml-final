@@ -97,7 +97,7 @@ LOCK="$M/.train.lock"   # directory lock (mkdir is atomic; flock is missing on m
   # forecast for the new slot with the current model
   [ -f "$M/meta.json" ] && { "$PY" predict_v2.py; echo "predict exit $?"; }
   # unusual jams: red far beyond the forecast made 30 min earlier, not an everyday rush hour
-  "$PY" incidents.py | head -n 5; echo "incidents exit ${PIPESTATUS[0]}"
+  "$PY" incidents.py | awk 'NR <= 5 || /confirmed/'; echo "incidents exit ${PIPESTATUS[0]}"   # awk reads to the end: head closed the pipe, print() died before the Telegram send
   # 3-10 h ahead ("today" models), after the short-term forecast and incidents, which need only +30 min
   [ -f "$M/day/meta.json" ] && { "$PY" predict_v2.py --models "$M/day"; echo "predict day exit $?"; }
 
