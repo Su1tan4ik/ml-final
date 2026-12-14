@@ -8,7 +8,10 @@ What is exact and what is not (shown with every answer):
   * rail cost: KTZ average revenue per tonne-km (2025: freight segment 2.46 trn KZT / 291 bn t-km =
     8.5 KZT), as a range — the exact tariff depends on the cargo's tariff class, wagon type and the
     regulated rate tables, which are not public (KTZ's own calculator is in the client cabinet);
-  * truck cost: market rates for a 20 t truck, 600-850 KZT/km (carriers' published prices, Nov 2026);
+  * truck cost: three truck classes; per km = diesel (litres/100 km x the month's diesel price, fuel.py)
+    + everything else (driver, wear, insurance, margin), calibrated so that a 20 t truck costs the market
+    600-850 KZT/km at the November 2026 diesel price; + toll sections on the route (OSM toll=yes,
+    roads.py) at the KazAvtoZhol per-km rate of the class (8.3-48 KZT/km on category I roads);
   * delivery time: normative daily distances of the KZ rail freight rules (edition 2004: train 550 km,
     wagon 330 km, container / small 180 km per day + 1-2 days to gather containers), NOT the real
     average — real trips are often longer; truck: ~600 km a day (one driver, rest rules);
@@ -25,6 +28,8 @@ import math
 from datetime import date
 from pathlib import Path
 
+from fuel import ANCHOR as FUEL_ANCHOR
+from fuel import price as diesel_price
 from network import network
 from roads import roads
 
@@ -40,8 +45,12 @@ TRAIN_T = 3000                        # from this much a whole train (route ship
 RAIL_KM_DAY = {"train": 550, "wagon": 330, "container": 180}
 RAIL_OPS_DAYS = 2                     # loading / acceptance at origin + unloading at destination
 CONTAINER_GATHER_DAYS = lambda km: 1 if km <= 1000 else 2   # noqa: E731
-TRUCK_T = 20
-TRUCK_KZT_KM = (600, 700, 850)        # per truck
+# trucks: name, capacity t, diesel l/100 km, market KZT/km at the anchor diesel price (lo, mid, hi),
+# toll KZT/km (KazAvtoZhol 2026: 8.3-48 KZT/km on category I by carrying capacity; passenger car 2.4)
+TRUCKS = [("Малотоннажный (до 5 т)", 5, 18, (300, 360, 450), 12.0),
+          ("Средний грузовик (до 10 т)", 10, 25, (420, 500, 620), 25.0),
+          ("Фура (20 т)", 20, 33, (600, 700, 850), 48.0)]
+TRUCK_SHOW_T = 3                      # a smaller class is offered while the load fits in 3 of them
 TRUCK_KM_DAY = 600
 MANY_TRUCKS = 20                      # more trucks at once than a shipper can usually book
 BORDER = {"Достык", "Алтынколь", "Сарыагаш", "Бейнеу", "Болашак", "Петропавловск", "Илецк", "Тобол"}
@@ -91,10 +100,21 @@ def options(a: str, b: str, tonnes: float, month: str, cargo: str = "general") -
          CONTAINER_T)
     if tonnes >= TRAIN_T:
         rail("train", math.ceil(tonnes / TRAIN_T), f"маршрутом ({math.ceil(tonnes / TRAIN_T)} поезд.)", 0)
-    trucks = math.ceil(tonnes / TRUCK_T)
+    fuel = diesel_price(month)
+    toll_km = road.get("toll_km", 0.0)
     t_days = math.ceil(rkm / TRUCK_KM_DAY) + 1
-    out.append({"mode": f"Фура ({trucks} шт. по {TRUCK_T} т)", "units": trucks, "km": rkm, "days": t_days,
-                "cost": [round(trucks * rkm * k) for k in TRUCK_KZT_KM]})
+    trucks = 0
+    for name, cap, l100, market, toll_rate in TRUCKS:
+        n = math.ceil(tonnes / cap)
+        if tonnes > TRUCK_SHOW_T * cap and cap != TRUCKS[-1][1]:
+            continue
+        per_km = [m - l100 / 100 * FUEL_ANCHOR[1] + l100 / 100 * fuel["price"] for m in market]
+        cost = [n * (rkm * k + toll_km * toll_rate) for k in per_km]
+        out.append({"mode": f"{name} × {n}", "units": n, "km": rkm, "days": t_days,
+                    "cost": [round(c) for c in cost],
+                    "parts": {"fuel": round(n * rkm * l100 / 100 * fuel["price"]),
+                              "toll": round(n * toll_km * toll_rate)}})
+        trucks = n
 
     cheapest = min(out, key=lambda o: o["cost"][1])
     fastest = min(out, key=lambda o: (o["days"], o["cost"][1]))
@@ -110,19 +130,28 @@ def options(a: str, b: str, tonnes: float, month: str, cargo: str = "general") -
                      "дефицит крытых вагонов и зерновозов" + (" — для зерна подавать заявку за 2–3 недели." if cargo == "grain" else "."))
     if m in WINTER_MONTHS:
         risks.append("Зима: на трассах бывают закрытия из-за метелей и гололёда — срок фуры может вырасти на 1–3 дня.")
+    if fuel["yy_pct"] >= 5:
+        risks.append(f"Дизель дорожает: {fuel['price']:.0f} ₸/л ({fuel['kind']}), +{fuel['yy_pct']:.1f}% за год "
+                     "— цена фуры может вырасти к моменту перевозки.")
     if trucks > MANY_TRUCKS:
         risks.append(f"{trucks} фур одновременно найти трудно: реально перевозка растянется на недели, "
                      "срок и цена фуры занижены.")
     if {sa.name, sb.name} & BORDER or any(x in (sa.name + sb.name) for x in BORDER):
         risks.append("Погранпереход: очередь на передачу вагонов и таможенное оформление, +1–5 дней.")
     return {"from": sa.name, "to": sb.name, "tonnes": tonnes, "month": month, "cargo": cargo,
-            "rail_km": km, "road_km": rkm, "electrified_share": r["electrified_share"],
+            "rail_km": km, "road_km": rkm, "toll_km": toll_km, "electrified_share": r["electrified_share"],
+            "diesel": fuel,
             "options": out, "cheapest": cheapest["mode"], "fastest": fastest["mode"],
             "risks": risks, "load": li, "path": r["path"],
             "assumptions": [
                 f"Цена ЖД — оценка по средней выручке КТЖ за тонно-км ({RAIL_KZT_TKM[1]} ₸, диапазон {RAIL_KZT_TKM[0]}–{RAIL_KZT_TKM[2]}); "
                 "точный тариф зависит от класса груза и типа вагона — калькулятор КТЖ в кабинете клиента.",
-                f"Фура — рыночные ставки {TRUCK_KZT_KM[0]}–{TRUCK_KZT_KM[2]} ₸/км за машину {TRUCK_T} т.",
+                f"Грузовик: дизель {fuel['price']:.0f} ₸/л ({fuel['kind']}; Бюро нацстатистики) × расход "
+                f"{'/'.join(str(t[2]) for t in TRUCKS)} л/100 км + остальное (водитель, износ, страховка, маржа) "
+                f"по рыночным ставкам; фура 20 т — {TRUCKS[-1][3][0]}–{TRUCKS[-1][3][2]} ₸/км при цене дизеля {FUEL_ANCHOR[1]:.0f} ₸.",
+                f"Платные участки на маршруте: {toll_km:.0f} км (по OSM), ставка КазАвтоЖол "
+                f"{'/'.join(f'{t[4]:g}' for t in TRUCKS)} ₸/км по классу машины (диапазон 8,3–48 ₸/км); "
+                "годовой абонемент для частых рейсов дешевле.",
                 "Сроки ЖД — нормативные (км в сутки по правилам перевозок), реальные бывают дольше.",
                 "Расстояния — по карте OSM; тарифное расстояние КТЖ может отличаться на несколько процентов.",
                 "Вагон и контейнер оплачиваются целиком; подвоз до станции и вывоз со станции не учтены."]}

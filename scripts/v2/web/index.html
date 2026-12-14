@@ -286,7 +286,8 @@
 <section id="tab-rail">
   <h2>Грузы ЖД — как перевезти дешевле и быстрее</h2>
   <p class="sub">Для юрлица: откуда, куда, сколько тонн и в каком месяце → варианты по железной дороге (повагонно,
-    в контейнерах, целым поездом) и фурами с оценкой цены и срока, плюс риски месяца. Сеть ЖД и дороги — из
+    в контейнерах, целым поездом) и грузовиками (до 5 т, до 10 т, фура 20 т) с оценкой цены и срока, плюс риски месяца.
+    Цена грузовика учитывает цену дизеля в этом месяце и платные участки трасс на маршруте. Сеть ЖД и дороги — из
     OpenStreetMap, прогноз загрузки сети — ML-модель на помесячной статистике перевозок (ниже).</p>
   <div class="note">ℹ️ Это <b>оценка</b>, а не тариф. Цена ЖД — по средней выручке КТЖ за тонно-км (точные ставки
     зависят от класса груза и типа вагона и публично не выкладываются — точный расчёт в кабинете клиента КТЖ);
@@ -1095,13 +1096,16 @@ async function calcRail() {
   $('rl-msg').textContent = '';
   $('rl-title').textContent = `${d.from} → ${d.to}: ${int(d.tonnes)} т, ${monthName(d.month)}`;
   $('rl-opt').querySelector('tbody').innerHTML = d.options.map(o => `<tr${o.mode === d.cheapest ? ' class="act"' : ''}>
-    <td>${esc(o.mode)}<div class="muted" style="font-size:12px">${int(Math.round(o.km))} км</div></td>
+    <td>${esc(o.mode)}<div class="muted" style="font-size:12px">${int(Math.round(o.km))} км${o.parts
+      ? ` · топливо ${money(o.parts.fuel)}${o.parts.toll ? ` · платные дороги ${money(o.parts.toll)}` : ''}` : ''}</div></td>
     <td class="n">${o.days} дн.</td><td class="n"><b>${money(o.cost[1])}</b></td>
     <td class="n muted">${money(o.cost[0])} … ${money(o.cost[2])}</td>
     <td>${o.mode === d.cheapest ? '<span class="pill" style="background:#1f4d2b">дешевле</span> ' : ''}${o.mode === d.fastest ? '<span class="pill" style="background:#1d3a5f">быстрее</span>' : ''}</td></tr>`).join('');
   $('rl-risks').innerHTML = d.risks.length ? d.risks.map(x => `<div style="margin:4px 0">⚠️ ${esc(x)}</div>`).join('')
     : '<div class="muted">Особых рисков в этом месяце не видно.</div>';
-  $('rl-ass').innerHTML = `ЖД ${int(Math.round(d.rail_km))} км (электрифицировано ${Math.round(d.electrified_share * 100)}%), дорога ${int(Math.round(d.road_km))} км.<br>`
+  $('rl-ass').innerHTML = `ЖД ${int(Math.round(d.rail_km))} км (электрифицировано ${Math.round(d.electrified_share * 100)}%), дорога ${int(Math.round(d.road_km))} км`
+    + (d.toll_km ? `, из них платных ${int(Math.round(d.toll_km))} км` : '')
+    + (d.diesel ? `. Дизель ${fmt(d.diesel.price, 0)} ₸/л (${esc(d.diesel.kind)})` : '') + '.<br>'
     + d.assumptions.map(x => '• ' + esc(x)).join('<br>');
   const line = d.path.map(([la, lo]) => [lo, la]);
   RMAP.getSource('route').setData({ type: 'Feature', geometry: { type: 'LineString', coordinates: line } });
