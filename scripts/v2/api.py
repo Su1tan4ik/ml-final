@@ -640,6 +640,17 @@ def rail_calc(src: str, dst: str, tonnes: float = Query(65, gt=0, le=1_000_000),
         raise HTTPException(400, str(e).strip("'\""))
 
 
+@app.get("/api/rail/laws")
+def rail_laws(limit: int = Query(30, ge=1, le=200)):
+    """Draft laws / orders on fuel, roads, freight and rail tariffs (scripts/rail/laws.py, daily)."""
+    f = RAIL_DATA / "laws.json"
+    if not f.exists():
+        return {"drafts": [], "checked": None}
+    d = json.loads(f.read_text())
+    return {"drafts": d.get("drafts", [])[:limit],
+            "checked": datetime.fromtimestamp(f.stat().st_mtime, timezone(timedelta(hours=5))).isoformat()}
+
+
 @app.get("/api/rail/monthly")
 def rail_monthly():
     import csv

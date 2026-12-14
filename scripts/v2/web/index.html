@@ -311,6 +311,14 @@
     <div class="card" style="padding:0;overflow:hidden;min-height:380px;position:relative"><div id="rl-map" style="position:absolute;inset:0"></div></div>
   </div>
   <div class="card" style="margin-top:14px">
+    <h3>Проекты законов и приказов, которые могут изменить цену или сроки перевозки</h3>
+    <div class="muted" style="font-size:12px;margin-bottom:8px">Портал публичного обсуждения
+      <a href="https://legalacts.egov.kz" target="_blank" rel="noopener">legalacts.egov.kz</a>, проверка раз в день:
+      топливо и акцизы, платные дороги, правила движения и весогабариты, перевозки грузов, ЖД и тарифы.
+      Это проекты, а не решения — в расчёт выше они не входят. <span id="rl-laws-checked"></span></div>
+    <div id="rl-laws"></div>
+  </div>
+  <div class="card" style="margin-top:14px">
     <h3>Перевозки грузов по ЖД Казахстана: факт и прогноз на месяц</h3>
     <div class="grid g4" id="rl-stats" style="margin-bottom:12px"></div>
     <div class="chart" style="height:320px"><canvas id="ch-rail"></canvas></div>
@@ -1084,6 +1092,7 @@ async function loadRail() {
   });
   $('rl-go').onclick = calcRail;
   loadRailMonthly();
+  loadRailLaws();
 }
 let railMarkers = [];
 async function calcRail() {
@@ -1113,6 +1122,15 @@ async function calcRail() {
   railMarkers = [line[0], line[line.length - 1]].map((c, i) => new maplibregl.Marker({ color: i ? '#e74c3c' : '#2ecc71' }).setLngLat(c).addTo(RMAP));
   const b = line.reduce((bb, c) => bb.extend(c), new maplibregl.LngLatBounds(line[0], line[0]));
   RMAP.fitBounds(b, { padding: 40, maxZoom: 9 });
+}
+async function loadRailLaws() {
+  const d = await api('/api/rail/laws');
+  if (d.checked) $('rl-laws-checked').textContent = 'Последняя проверка: ' + local(d.checked) + '.';
+  $('rl-laws').innerHTML = d.drafts.length ? '<table><thead><tr><th>Проект</th><th>Тема</th><th>Кто</th><th class="n">Обсуждение до</th></tr></thead><tbody>'
+    + d.drafts.map(x => `<tr><td><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title)}</a></td>
+        <td>${x.topics.map(t => `<span class="pill" style="background:#2d313a">${esc(t)}</span>`).join(' ')}</td>
+        <td class="muted">${esc(x.org)}</td><td class="n">${esc(x.deadline)}</td></tr>`).join('') + '</tbody></table>'
+    : '<div class="muted">Пока подходящих проектов не найдено.</div>';
 }
 async function loadRailMonthly() {
   const d = await api('/api/rail/monthly');
