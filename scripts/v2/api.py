@@ -117,8 +117,10 @@ def _scores_sql(ts: datetime, h: int) -> str:
     """Subquery (edge_id, dir, score): observations (h=0) or forecast made at ts for ts+h*30min.
     Values are server-side (ts from DB, h validated int) — not user strings."""
     if h == 0:
-        return f"SELECT edge_id, dir, score, NULL::real AS lo, NULL::real AS hi FROM traffic_obs WHERE ts = '{ts.isoformat()}'"
-    return (f"SELECT edge_id, dir, score, score_lo AS lo, score_hi AS hi FROM forecast WHERE made_at = '{ts.isoformat()}' "
+        return (f"SELECT edge_id, dir, score, NULL::real AS lo, NULL::real AS hi, NULL::real AS p "
+                f"FROM traffic_obs WHERE ts = '{ts.isoformat()}'")
+    # p = p_congested: P(score >= 5.5 at the target); calibrated live (14-15.12: 0.35 -> 0.35-0.38 observed)
+    return (f"SELECT edge_id, dir, score, score_lo AS lo, score_hi AS hi, p_congested AS p FROM forecast WHERE made_at = '{ts.isoformat()}' "
             f"AND target_ts = '{ts.isoformat()}'::timestamptz + interval '{30 * int(h)} minutes'")
 
 
@@ -157,7 +159,7 @@ def _at_source(cur, at: datetime):
                     (slot, made))
         fmade = cur.fetchone()[0]
         if fmade is not None:            # within the model horizons: the model, not the 3-week profile
-            return (f"SELECT edge_id, dir, score, score_lo AS lo, score_hi AS hi FROM forecast "
+            return (f"SELECT edge_id, dir, score, score_lo AS lo, score_hi AS hi, p_congested AS p FROM forecast "
                     f"WHERE made_at = '{fmade.isoformat()}' AND target_ts = '{slot.isoformat()}'",
                     {"kind": "short_forecast", "ts": slot.isoformat(), "made_at": fmade.isoformat(),
                      "h": int((slot - fmade) // timedelta(minutes=30))})
@@ -170,7 +172,7 @@ def _at_source(cur, at: datetime):
     if not 1 <= k <= hours:
         raise HTTPException(404, f"outside the forecast range ({start:%Y-%m-%d %H:%M} UTC + {hours} h)")
     hour = start + timedelta(hours=k - 1)
-    return (f"SELECT edge_id, dir, score[{k}] / 100.0 AS score, NULL::real AS lo, NULL::real AS hi "
+    return (f"SELECT edge_id, dir, score[{k}] / 100.0 AS score, NULL::real AS lo, NULL::real AS hi, NULL::real AS p "
             f"FROM forecast_long WHERE made_on = '{made_on}'",
             {"kind": "long_forecast", "ts": hour.isoformat(), "made_on": str(made_on)})
 
@@ -251,7 +253,7 @@ def traffic(ts: datetime | None = None, h: int = Query(0, ge=0, le=24), at: date
                          'geometry', ST_AsGeoJSON(CASE WHEN o.dir = -1 THEN ST_Reverse(e.geom) ELSE e.geom END, 6)::json,
                          'properties', json_build_object('edge_id', e.edge_id, 'dir', o.dir,
                                        'score', round(o.score::numeric, 2), 'closed', z.edge_id IS NOT NULL,
-                                       'lo', round(o.lo::numeric, 2), 'hi', round(o.hi::numeric, 2),
+                                       'lo', round(o.lo::numeric, 2), 'hi', round(o.hi::numeric, 2), 'p', round(o.p::numeric, 2),
                                        'name', e.name, 'highway', e.highway))), '[]'::json))
                 FROM (""" + src + """) o JOIN road_edge e USING (edge_id)
                 LEFT JOIN (""" + closed + """) z ON z.edge_id = e.edge_id""", (desc["ts"], json.dumps(desc)))
@@ -269,7 +271,7 @@ def traffic(ts: datetime | None = None, h: int = Query(0, ge=0, le=24), at: date
                      'geometry', ST_AsGeoJSON(CASE WHEN o.dir = -1 THEN ST_Reverse(e.geom) ELSE e.geom END, 6)::json,
                      'properties', json_build_object('edge_id', e.edge_id, 'dir', o.dir,
                                    'score', round(o.score::numeric, 2), 'closed', z.edge_id IS NOT NULL,
-                                   'lo', round(o.lo::numeric, 2), 'hi', round(o.hi::numeric, 2),
+                                   'lo', round(o.lo::numeric, 2), 'hi', round(o.hi::numeric, 2), 'p', round(o.p::numeric, 2),
                                    'name', e.name, 'highway', e.highway))), '[]'::json))
             FROM (""" + src + """) o JOIN road_edge e USING (edge_id)
             LEFT JOIN (""" + closed + """) z ON z.edge_id = e.edge_id""", (ts, h))
@@ -323,7 +325,7 @@ NEAREST_SQL = """SELECT node_id FROM road_node
 def _route(cur, a, b, ts, mode, h=0, src=None, when=None):
     if src is None:
         src = _scores_sql(ts, h) if ts else ("SELECT 0 AS edge_id, 0 AS dir, 1.5::real AS score, NULL::real AS lo, "
-                                             "NULL::real AS hi WHERE false")
+                                             "NULL::real AS hi, NULL::real AS p WHERE false")
     edges_sql = ROUTE_EDGES_SQL.format(mode=mode, src=src, closed=_closed_sql(when))
     cur.execute("""
         WITH p AS (SELECT * FROM pgr_dijkstra(%s, %s::bigint, %s::bigint, directed => true)),

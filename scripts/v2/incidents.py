@@ -131,7 +131,7 @@ def main():
                     new.append(e)
         alert = confirmed(conn, t, found)
         for e in alert:
-            e["next"] = next_forecast(conn, t, e)
+            e["next"], e["p"] = next_forecast(conn, t, e)
     print(f"  confirmed (>= {30 * (ALERT_SLOTS - 1)} min, >= {ALERT_MIN_LENGTH_M} m, major road): {len(alert)}"
           + "".join(f"\n  {e['street'] or '?'}: {e['length_m']} m, now {e['obs']}, next 30 min {e['next']}" for e in alert))
     if alert and not a.dry_run:
@@ -144,18 +144,20 @@ def message(t: datetime, alert: list[dict]) -> str:
     return (f"⚠️ Пробка держится больше часа ({local(t)} Алматы):\n" + "\n".join(
         f"• {e['street'] or 'участок'} — {int(e['length_m'])} м, сейчас балл {e['obs']}"
         + (f"; прогноз на {local(t + timedelta(minutes=30))}: {e['next']}" if e.get("next") is not None else "")
+        + (f", вероятность, что пробка останется: {round(100 * e['p'])}%" if e.get("p") is not None else "")
         for e in alert)
-        + "\nТакие пробки обычно рассасываются: через 30 мин красными остаются ~3 из 10.")
+        + "\nВ среднем такие пробки рассасываются: через 30 мин красными остаются ~3 из 10.")
 
 
-def next_forecast(conn, t: datetime, e: dict) -> float | None:
+def next_forecast(conn, t: datetime, e: dict) -> tuple[float | None, float | None]:
     """The model's forecast made at t for t+30 min on the episode's red segments (predict_v2 runs
-    before this script in run_scrape.sh); None if there is none."""
-    v = conn.execute("""SELECT avg(f.score) FROM forecast f
+    before this script in run_scrape.sh): mean score and mean P(jam >= 5.5) of the classifier
+    (calibrated live 14-15.12, also on segments red at forecast time); None if there is none."""
+    v, pc = conn.execute("""SELECT avg(f.score), avg(f.p_congested) FROM forecast f
                         JOIN traffic_obs o ON o.ts = %s AND o.edge_id = f.edge_id AND o.dir = f.dir AND o.score >= %s
                         WHERE f.made_at = %s AND f.target_ts = %s AND f.edge_id = ANY(%s)""",
-                     (t, RED, t, t + timedelta(minutes=30), e["edge_ids"])).fetchone()[0]
-    return None if v is None else round(float(v), 1)
+                     (t, RED, t, t + timedelta(minutes=30), e["edge_ids"])).fetchone()
+    return (None if v is None else round(float(v), 1)), (None if pc is None else round(float(pc), 2))
 
 
 def confirmed(conn, t: datetime, found: list[dict]) -> list[dict]:
