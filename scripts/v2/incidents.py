@@ -10,10 +10,14 @@ Rule per (edge, direction) at the latest slot t:
   * red at about this time of day (+-30 min) on at most RECURRENT_DAYS of the previous 7 days
 Episodes: connected flagged edges (shared node), at least MIN_LENGTH_M of road.
 Stored in `incident` (all of them: the site shows them). Telegram only for CONFIRMED ones: the episode
-overlaps one of the previous slot (red for >= 30 min), is >= ALERT_MIN_LENGTH_M long and touches a
-major road, and was not already confirmed a slot earlier. Without that filter it was ~830 messages a
-day (7 days to 14.12): 98% of episodes are gone 30 min later - short red bits of Yandex on side
-streets, at night a single slow car; confirmed ones are ~3 a day.
+overlaps one of each of the previous ALERT_SLOTS - 1 slots (red for >= 1 h), is >= ALERT_MIN_LENGTH_M
+long and touches a major road, and was not already confirmed a slot earlier. Without a filter it was
+~830 messages a day (7 days to 14.12): 98% of episodes are gone 30 min later - short red bits of
+Yandex on side streets, at night a single slow car. With 2 slots (14-16.12, ~3 a day) 80% were gone
+within 30 min after the message, and the model forecast that right (MAE 1.47; "keep it red" 2.98);
+after 3 slots on a major road >= 300 m: 9 messages in 14 days, 30% still red 30 min later (2-16.12;
+the model's MAE 1.69, "keep it red" 2.65). So the message waits for 3 slots and shows the model's
+forecast for the next 30 min made at that slot.
 
     python incidents.py            # latest slot
     python incidents.py --ts 2026-12-01T13:00:00Z --dry-run
@@ -31,7 +35,8 @@ from db import connect
 RED, JUMP, MARGIN = 6.5, 2.5, 0.25
 RECURRENT_DAYS = 1
 MIN_LENGTH_M = 150
-ALERT_MIN_LENGTH_M = 500
+ALERT_MIN_LENGTH_M = 300            # with 3 slots: ~4 messages a week (500 m: one in 5 days)
+ALERT_SLOTS = 3                      # consecutive flagged slots before a message (>= 1 h)
 MAJOR = ("motorway", "trunk", "primary", "secondary")
 
 
@@ -125,24 +130,45 @@ def main():
                 if cur.fetchone():
                     new.append(e)
         alert = confirmed(conn, t, found)
-    print(f"  confirmed (>= 30 min, >= {ALERT_MIN_LENGTH_M} m, major road): {len(alert)}")
+        for e in alert:
+            e["next"] = next_forecast(conn, t, e)
+    print(f"  confirmed (>= {30 * (ALERT_SLOTS - 1)} min, >= {ALERT_MIN_LENGTH_M} m, major road): {len(alert)}"
+          + "".join(f"\n  {e['street'] or '?'}: {e['length_m']} m, now {e['obs']}, next 30 min {e['next']}" for e in alert))
     if alert and not a.dry_run:
         from notify import send
-        local = (t + timedelta(hours=5)).strftime("%H:%M")
-        send(f"⚠️ Пробка держится больше 30 мин ({local} Алматы):\n" + "\n".join(
-            f"• {e['street'] or 'участок'} — {e['length_m']} м, балл {e['obs']} при прогнозе {e['forecast']}" for e in alert))
+        send(message(t, alert))
+
+
+def message(t: datetime, alert: list[dict]) -> str:
+    local = lambda x: (x + timedelta(hours=5)).strftime("%H:%M")       # noqa: E731
+    return (f"⚠️ Пробка держится больше часа ({local(t)} Алматы):\n" + "\n".join(
+        f"• {e['street'] or 'участок'} — {int(e['length_m'])} м, сейчас балл {e['obs']}"
+        + (f"; прогноз на {local(t + timedelta(minutes=30))}: {e['next']}" if e.get("next") is not None else "")
+        for e in alert)
+        + "\nТакие пробки обычно рассасываются: через 30 мин красными остаются ~3 из 10.")
+
+
+def next_forecast(conn, t: datetime, e: dict) -> float | None:
+    """The model's forecast made at t for t+30 min on the episode's red segments (predict_v2 runs
+    before this script in run_scrape.sh); None if there is none."""
+    v = conn.execute("""SELECT avg(f.score) FROM forecast f
+                        JOIN traffic_obs o ON o.ts = %s AND o.edge_id = f.edge_id AND o.dir = f.dir AND o.score >= %s
+                        WHERE f.made_at = %s AND f.target_ts = %s AND f.edge_id = ANY(%s)""",
+                     (t, RED, t, t + timedelta(minutes=30), e["edge_ids"])).fetchone()[0]
+    return None if v is None else round(float(v), 1)
 
 
 def confirmed(conn, t: datetime, found: list[dict]) -> list[dict]:
-    """Episodes of slot t worth a message: long, on a major road, also flagged at t-30 min (so not a
-    one-slot flicker) and not at t-60 min (then it was already confirmed and sent a slot ago)."""
+    """Episodes of slot t worth a message: long, on a major road, also flagged in each of the previous
+    ALERT_SLOTS - 1 slots (red for >= 1 h, not a flicker) and not one slot before that (then it was
+    already confirmed and sent a slot ago)."""
     out = []
     for e in found:
         if e["length_m"] < ALERT_MIN_LENGTH_M or not e["major"]:
             continue
         seen = [conn.execute("SELECT EXISTS (SELECT 1 FROM incident WHERE ts = %s AND edge_ids && %s::int[])",
-                             (t - timedelta(minutes=m), e["edge_ids"])).fetchone()[0] for m in (30, 60)]
-        if seen[0] and not seen[1]:
+                             (t - timedelta(minutes=30 * k), e["edge_ids"])).fetchone()[0] for k in range(1, ALERT_SLOTS + 1)]
+        if all(seen[:-1]) and not seen[-1]:
             out.append(e)
     return out
 
