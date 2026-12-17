@@ -69,18 +69,32 @@ class Roads:
         d, k = self.tree.query(_xy([lat], [lon])[0])
         return int(self.keep[k]), float(d)
 
-    def km(self, lat1, lon1, lat2, lon2) -> dict:
+    def path(self, lat1, lon1, lat2, lon2) -> dict:
+        """Shortest road route: node coordinates along it, km and OSM toll flag of each segment, km from
+        the start at each node. The calculator lays the toll sections OSM does not know yet, the regions
+        of the spring limits and the city exits on it."""
         a, da = self.snap(lat1, lon1)
         b, db = self.snap(lat2, lon2)
         dist, pred = dijkstra(self.g, indices=a, return_predecessors=True)
-        toll_km, cur = 0.0, b
+        if not np.isfinite(dist[b]):
+            raise ValueError("нет пути по дорогам между этими точками")
+        nodes, cur = [b], b
         while cur != a and pred[cur] >= 0:
-            if (int(pred[cur]), int(cur)) in self.toll:
-                toll_km += float(self.g[pred[cur], cur])
-            cur = pred[cur]
-        # the access to the main roads (city streets are not in the graph) counted as straight line x1.3
-        return {"km": round(float(dist[b] + 1.3 * (da + db)), 1), "snap_km": round(da + db, 1),
-                "toll_km": round(toll_km, 1), "straight_km": round(float(_hav(lat1, lon1, lat2, lon2)), 1)}
+            cur = int(pred[cur])
+            nodes.append(cur)
+        nodes.reverse()
+        seg_km = np.array([float(self.g[i, j]) for i, j in zip(nodes, nodes[1:])])
+        seg_toll = np.array([(int(i), int(j)) in self.toll for i, j in zip(nodes, nodes[1:])], bool)
+        return {"lat": self.lat[nodes], "lon": self.lon[nodes], "seg_km": seg_km, "seg_toll": seg_toll,
+                "cum_km": np.r_[0.0, np.cumsum(seg_km)],
+                # the access to the main roads (city streets are not in the graph) counted as straight line x1.3
+                "km": round(float(dist[b] + 1.3 * (da + db)), 1), "snap_km": round(da + db, 1),
+                "straight_km": round(float(_hav(lat1, lon1, lat2, lon2)), 1)}
+
+    def km(self, lat1, lon1, lat2, lon2) -> dict:
+        p = self.path(lat1, lon1, lat2, lon2)
+        return {"km": p["km"], "snap_km": p["snap_km"], "toll_km": round(float(p["seg_km"][p["seg_toll"]].sum()), 1),
+                "straight_km": p["straight_km"]}
 
 
 @lru_cache(maxsize=1)

@@ -13,3 +13,9 @@ models_v2/
 # CatBoost training logs (experiments/)
 catboost_info/
 data/rail/raw/
+
+# generated on the server by scripts/rail (fuel.py, rail_monthly.py, laws.py); rules.json is curated and tracked
+data/rail/fuel.csv
+data/rail/forecast.json
+data/rail/backtest.json
+data/rail/laws.json

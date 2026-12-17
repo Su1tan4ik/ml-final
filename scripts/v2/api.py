@@ -667,6 +667,181 @@ def rail_monthly():
     return {"history": rows[-72:], "forecast": fc, "backtest": bt}
 
 
+# ---------------------------------------------------------------- freight planner: date, holidays, city traffic, laws
+# The calculator (scripts/rail/calculator.py) plans a trip on a DATE; here it gets the city parts of a truck
+# trip from our traffic data: the fastest route warehouse -> city exit (origin) and city entry -> warehouse
+# (destination) on that city's graph, timed for every hour by the city's 3-week ML forecast (Almaty; holidays
+# count as Sundays) or, for a city without one (Astana), by its observed weekday / Saturday / Sunday-or-holiday
+# profile of the last 28 days. Cached 30 min per route; without traffic the calculator still answers.
+FREIGHT_LEG_TTL = 1800
+FREIGHT_CARGO = {"general", "grain", "coal", "metal", "oil", "food"}
+_freight_legs_cache: dict = {}
+_EMPTY_SCORES = "SELECT 0 AS edge_id, 0 AS dir, 1.5::real AS score WHERE false"
+
+
+def _city_of(lat: float, lon: float) -> str | None:
+    for cid, c in CITIES.items():
+        la0, lo0, la1, lo1 = c["bbox"]
+        if la0 <= lat <= la1 and lo0 <= lon <= lo1:
+            return cid
+    return None
+
+
+def _leg_profile(rows) -> dict:
+    """Mean minutes by (weekday / saturday / sunday-or-holiday, hour) from (local hour, minutes) rows."""
+    import calculator
+    acc: dict = {}
+    for t, m in rows:
+        acc.setdefault((calculator.daytype(t.date()), t.hour), []).append(m)
+    return {k: [round(sum(acc[(k, h)]) / len(acc[(k, h)]), 1) if (k, h) in acc else None for h in range(24)]
+            for k in ("weekday", "saturday", "sunday")}
+
+
+def _city_leg(city: str, a: tuple, b: tuple) -> dict | None:
+    import time
+    key = (city, *(round(x, 4) for x in (*a, *b)))
+    hit = _freight_legs_cache.get(key)
+    if hit and time.monotonic() - hit[0] < FREIGHT_LEG_TTL:
+        return hit[1]
+    token = use_city(city)
+    try:
+        with connect() as c, c.cursor() as cur:
+            cur.execute(NEAREST_SQL, (a[1], a[0])); na = cur.fetchone()[0]
+            cur.execute(NEAREST_SQL, (b[1], b[0])); nb = cur.fetchone()[0]
+            edges_sql = ROUTE_EDGES_SQL.format(mode="time", src=_EMPTY_SCORES, closed="SELECT 0 AS edge_id WHERE false")
+            cur.execute("""SELECT e.edge_id, CASE WHEN p.node = e.source THEN 1 ELSE -1 END, e.length_m,
+                                  free_speed_ms(e.highway)
+                           FROM pgr_dijkstra(%s, %s::bigint, %s::bigint, directed => true) p
+                           JOIN road_edge e ON e.edge_id = p.edge ORDER BY p.seq""", (edges_sql, na, nb))
+            seg = cur.fetchall()
+            if not seg:
+                return None
+            arrs = tuple(map(list, zip(*seg)))
+            leg = {"city": city, "km": round(sum(arrs[2]) / 1000, 2),
+                   "free_min": round(sum(l / v for l, v in zip(arrs[2], arrs[3])) / 60, 1)}
+            cur.execute("SELECT made_on, start_ts, hours FROM forecast_long_run ORDER BY made_on DESC LIMIT 1"
+                        if c.execute("SELECT to_regclass('forecast_long_run')").fetchone()[0] else "SELECT NULL WHERE false")
+            run = cur.fetchone()
+            if run:
+                made_on, start, hours = run
+                cur.execute("""WITH seg(edge_id, d, len, v) AS (
+                                 SELECT * FROM unnest(%s::int[], %s::int[], %s::float8[], %s::float8[]))
+                               SELECT k, sum(seg.len / (seg.v * congestion_factor(coalesce(f.score[k], b.score[k]) / 100.0))) / 60
+                               FROM seg CROSS JOIN generate_series(1, %s) k
+                               LEFT JOIN forecast_long f ON f.made_on = %s AND f.edge_id = seg.edge_id AND f.dir = seg.d
+                               LEFT JOIN forecast_long b ON b.made_on = %s AND b.edge_id = seg.edge_id AND b.dir = 0
+                               GROUP BY k ORDER BY k""", (*arrs, hours, made_on, made_on))
+                minutes = [round(float(m), 1) for _, m in cur.fetchall()]
+                t0 = (start.astimezone(timezone.utc) + timedelta(hours=5)).replace(tzinfo=None)
+                leg.update({"start": t0.isoformat(), "hourly": minutes,
+                            "profile": _leg_profile((t0 + timedelta(hours=k), m) for k, m in enumerate(minutes)),
+                            "source": f"ML-прогноз на 3 недели от {made_on:%d.%m} (праздник = воскресенье)",
+                            "profile_source": "типичная неделя из 3-недельного прогноза"})
+            else:
+                cur.execute("""WITH seg(edge_id, d, len, v) AS (
+                                 SELECT * FROM unnest(%s::int[], %s::int[], %s::float8[], %s::float8[])),
+                               o AS (SELECT edge_id, dir, date_trunc('hour', (ts AT TIME ZONE 'UTC') + interval '5 hours') AS lh,
+                                            avg(score) AS score
+                                     FROM traffic_obs WHERE ts > now() - interval '28 days' AND edge_id = ANY(%s)
+                                     GROUP BY 1, 2, 3)
+                               SELECT h.lh, sum(seg.len / (seg.v * congestion_factor(coalesce(f.score, b.score)))) / 60
+                               FROM (SELECT DISTINCT lh FROM o) h CROSS JOIN seg
+                               LEFT JOIN o f ON f.lh = h.lh AND f.edge_id = seg.edge_id AND f.dir = seg.d
+                               LEFT JOIN o b ON b.lh = h.lh AND b.edge_id = seg.edge_id AND b.dir = 0
+                               GROUP BY h.lh ORDER BY h.lh""", (*arrs, arrs[0]))
+                rows = [(t, float(m)) for t, m in cur.fetchall()]
+                if rows:
+                    days_n = len({t.date() for t, _ in rows})
+                    leg.update({"profile": _leg_profile(rows),
+                                "source": f"профиль по наблюдениям за {days_n} дн. (будни / суббота / воскресенье и праздники)",
+                                "profile_source": f"профиль по наблюдениям за {days_n} дн."})
+    finally:
+        reset_city(token)
+    _freight_legs_cache[key] = (time.monotonic(), leg)
+    return leg
+
+
+def _freight_legs(g: dict, a_pt: tuple | None, b_pt: tuple | None) -> dict:
+    """City legs of the road route: from the warehouse (or the station) to the last point of the route inside the
+    origin city's box, and from the first point inside the destination city's box to the warehouse."""
+    import numpy as np
+    lat, lon = g["road"]["lat"], g["road"]["lon"]
+    pa = a_pt or (g["sa"][1], g["sa"][2])
+    pb = b_pt or (g["sb"][1], g["sb"][2])
+    ca, cb = _city_of(*pa), _city_of(*pb)
+    out = {}
+
+    def box(cid):
+        la0, lo0, la1, lo1 = CITIES[cid]["bbox"]
+        return (lat >= la0) & (lat <= la1) & (lon >= lo0) & (lon <= lo1)
+
+    if ca and ca == cb:
+        return out                                   # a trip inside one city: no intercity part
+    if ca:
+        ins = box(ca)
+        if ins[0]:
+            i = int(np.argmin(ins)) - 1 if not ins.all() else len(lat) - 1
+            leg = _city_leg(ca, pa, (float(lat[i]), float(lon[i])))
+            if leg:
+                out["origin"] = {**leg, "point": [float(pa[0]), float(pa[1])], "path_idx": i}
+    if cb:
+        ins = box(cb)
+        if ins[-1]:
+            rev = ins[::-1]
+            j = len(lat) - int(np.argmin(rev)) if not rev.all() else 0
+            leg = _city_leg(cb, (float(lat[j]), float(lon[j])), pb)
+            if leg:
+                out["dest"] = {**leg, "point": [float(pb[0]), float(pb[1])], "path_idx": j}
+    return out
+
+
+@app.get("/api/freight/plan")
+def freight_plan(src: str, dst: str, tonnes: float = Query(65, gt=0, le=1_000_000),
+                 day: str | None = Query(None, alias="date", pattern=r"^\d{4}-\d{2}-\d{2}$"),
+                 cargo: str = "general", work: str = "weekdays", scenario: bool = False,
+                 hour: int | None = Query(None, ge=0, le=23),
+                 a_lat: float | None = None, a_lon: float | None = None,
+                 b_lat: float | None = None, b_lon: float | None = None,
+                 days_ahead: int = Query(35, ge=7, le=60)):
+    """A shipment on a date: every option with its timeline and cost (holidays, city traffic, laws in force),
+    the same shipment on each of the next `days_ahead` days (when to ship) and its cost month by month with
+    the jumps the laws make (timeline)."""
+    from datetime import date as _date
+    _, calculator = _rail()
+    if cargo not in FREIGHT_CARGO or work not in calculator.WORK:
+        raise HTTPException(400, f"cargo: {', '.join(sorted(FREIGHT_CARGO))}; work: {', '.join(calculator.WORK)}")
+    today = datetime.now(timezone(timedelta(hours=5))).date()
+    d = _date.fromisoformat(day) if day else today + timedelta(days=1)
+    try:
+        g = calculator.geometry(src, dst)
+    except (KeyError, ValueError) as e:
+        raise HTTPException(400, str(e).strip("'\""))
+    except FileNotFoundError:
+        raise HTTPException(503, "сеть ЖД / дороги не загружены: scripts/rail/network.py fetch, roads.py build")
+    pa = (a_lat, a_lon) if a_lat is not None and a_lon is not None else None
+    pb = (b_lat, b_lon) if b_lat is not None and b_lon is not None else None
+    traffic_error = None
+    try:
+        legs = _freight_legs(g, pa, pb)
+    except Exception as e:                           # traffic refines the plan; without it the plan still works
+        legs, traffic_error = {}, f"{type(e).__name__}: {e}"[:300]
+    plan = calculator.plan(src, dst, tonnes, d, cargo, work, scenario, legs=legs, hour=hour)
+    plan["traffic_error"] = traffic_error
+    return {"today": today.isoformat(), "plan": plan,
+            "days": calculator.days(src, dst, tonnes, today + timedelta(days=1), days_ahead, cargo, work, scenario, legs),
+            "timeline": calculator.timeline(src, dst, tonnes, today, 18, cargo)}
+
+
+@app.get("/api/freight/rules")
+def freight_rules():
+    """The register of laws, orders and decisions the freight calculator applies (data/rail/rules.json)."""
+    _rail()
+    import rules
+    f = rules.RULES
+    return {"rules": [rules.public(r) for r in rules.load()],
+            "updated": datetime.fromtimestamp(f.stat().st_mtime, timezone(timedelta(hours=5))).isoformat() if f.exists() else None}
+
+
 @app.get("/api/collection")
 def collection():
     return _q("""SELECT ts, tiles_total, tiles_ok, tiles_empty, tiles_err, rows_written, note,
