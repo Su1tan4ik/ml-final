@@ -74,6 +74,7 @@
   .lv4 { background: #dc2828; color: #fff; } .lv5 { background: #780000; color: #fff; }
   .lvbtn button.on { outline: 2px solid #fff; }
   tr.act td { background: #2a1d1d; }
+  .nowrap { white-space: nowrap; }
   .maplibregl-popup-content { background: #1a1d23; color: #e6e6e6; }
   .maplibregl-popup-tip { border-top-color: #1a1d23 !important; border-bottom-color: #1a1d23 !important; }
 </style>
@@ -89,7 +90,7 @@
   <button class="tab" data-tab="models">Модели</button>
   <button class="tab" data-tab="recs">Рекомендации</button>
   <button class="tab" data-tab="coll">Сбор данных</button>
-  <button class="tab" data-tab="rail">Грузы ЖД</button>
+  <button class="tab" data-tab="rail">Грузоперевозки</button>
   <button class="tab" data-tab="arch">Архитектура</button>
   <div class="status" id="status"></div>
 </header>
@@ -284,38 +285,73 @@
 
 <!-- ============================ RAIL FREIGHT ============================ -->
 <section id="tab-rail">
-  <h2>Грузы ЖД — как перевезти дешевле и быстрее</h2>
-  <p class="sub">Для юрлица: откуда, куда, сколько тонн и в каком месяце → варианты по железной дороге (повагонно,
-    в контейнерах, целым поездом) и грузовиками (до 5 т, до 10 т, фура 20 т) с оценкой цены и срока, плюс риски месяца.
-    Цена грузовика учитывает цену дизеля в этом месяце и платные участки трасс на маршруте. Сеть ЖД и дороги — из
-    OpenStreetMap, прогноз загрузки сети — ML-модель на помесячной статистике перевозок (ниже).</p>
-  <div class="note">ℹ️ Это <b>оценка</b>, а не тариф. Цена ЖД — по средней выручке КТЖ за тонно-км (точные ставки
-    зависят от класса груза и типа вагона и публично не выкладываются — точный расчёт в кабинете клиента КТЖ);
-    сроки ЖД — нормативные, реальные бывают дольше; подвоз до станции не учтён.</div>
+  <h2>Грузоперевозки между городами — дешевле, быстрее и в какой день</h2>
+  <p class="sub">Для компании: откуда, куда, сколько тонн и <b>в какой день</b> → варианты по железной дороге (повагонно,
+    в контейнерах, целым поездом) и грузовиками (до 5 т, до 10 т, фура 20 т с одним или двумя водителями): когда выехать,
+    когда груз будет выгружен и сколько это стоит. В расчёте — <b>праздники и выходные</b> (склады закрыты, простой,
+    доплата водителю), <b>пробки</b> в Алматы и Астане на час выезда и подъезда (наши ML-прогнозы), <b>законы и решения</b>
+    на дату отправки (МРП и платные участки, тарифы КТЖ, пенсионные взносы, весенние ограничения, запрет для грузовиков
+    в центре Алматы, режим водителя) и риски месяца.</p>
+  <div class="note">ℹ️ Это <b>оценка</b>, а не тариф. Цена ЖД — средняя выручка КТЖ за тонно-км × повышения тарифа с тех пор
+    (точные ставки зависят от класса груза и типа вагона — расчёт в кабинете клиента КТЖ); сроки ЖД — нормативные;
+    подвоз до станции не учтён. Каждое правило в расчёте — со ссылкой на источник (реестр внизу).</div>
   <div class="card" style="display:flex;flex-wrap:wrap;gap:10px 14px;align-items:flex-end">
-    <label>Откуда<br><input id="rl-src" list="rl-st" value="Алматы-1" style="width:220px"></label>
-    <label>Куда<br><input id="rl-dst" list="rl-st" value="Астана-1" style="width:220px"></label>
-    <label>Тонн<br><input id="rl-t" type="number" min="1" step="1" value="120" style="width:100px"></label>
-    <label>Месяц<br><input id="rl-m" type="month"></label>
-    <label>Груз<br><select id="rl-c"><option value="general">общий</option><option value="grain">зерно</option>
-      <option value="coal">уголь</option><option value="metal">металл</option><option value="oil">нефтепродукты</option></select></label>
+    <label>Откуда<br><input id="rl-src" list="rl-st" value="Алматы-1" style="width:200px"></label>
+    <label>Куда<br><input id="rl-dst" list="rl-st" value="Астана-1" style="width:200px"></label>
+    <label>Тонн<br><input id="rl-t" type="number" min="1" step="1" value="120" style="width:90px"></label>
+    <label>Дата отправки<br><input id="fr-date" type="date"></label>
+    <label>Груз<br><select id="rl-c"><option value="general">общий</option><option value="food">продукты питания</option>
+      <option value="grain">зерно</option><option value="coal">уголь</option><option value="metal">металл</option>
+      <option value="oil">нефтепродукты</option></select></label>
+    <label>Склады работают<br><select id="fr-work"><option value="weekdays">по будням 9–18</option>
+      <option value="daily">ежедневно 9–18</option><option value="24/7">круглосуточно</option></select></label>
+    <label style="align-self:center"><input type="checkbox" id="fr-scen"> с планами и проектами законов</label>
     <button class="primary" id="rl-go">Рассчитать</button>
     <span class="muted" id="rl-msg"></span>
     <datalist id="rl-st"></datalist>
+    <div class="muted" style="flex-basis:100%;font-size:12px">📍 Склад в Алматы или Астане (по умолчанию — у станции):
+      <a id="fr-pick-a">указать склад отправителя на карте</a> · <a id="fr-pick-b">склад получателя</a> ·
+      <a id="fr-pick-x">сбросить</a> <span id="fr-pts"></span></div>
   </div>
   <div class="grid g2" style="margin-top:14px">
-    <div class="card"><h3 id="rl-title">Варианты</h3><table id="rl-opt"><thead><tr><th>Вариант</th><th class="n">Срок</th>
-      <th class="n">Цена (оценка)</th><th class="n">Диапазон</th><th></th></tr></thead><tbody></tbody></table>
-      <div id="rl-risks" style="margin-top:12px"></div>
-      <div class="muted" id="rl-ass" style="margin-top:10px;font-size:12px;line-height:1.5"></div></div>
-    <div class="card" style="padding:0;overflow:hidden;min-height:380px;position:relative"><div id="rl-map" style="position:absolute;inset:0"></div></div>
+    <div class="card"><h3 id="rl-title">Варианты</h3>
+      <table id="rl-opt"><thead><tr><th>Вариант</th><th>Выезд</th><th>Выгружено</th><th class="n">Срок</th>
+        <th class="n">Цена (оценка)</th><th></th></tr></thead><tbody></tbody></table>
+      <div class="muted" style="font-size:12px;margin-top:6px">Нажмите на строку — хронология рейса и из чего складывается цена.</div>
+      <div id="fr-notes" style="margin-top:12px"></div>
+      <div id="rl-risks" style="margin-top:8px"></div></div>
+    <div class="card" style="padding:0;overflow:hidden;min-height:420px;position:relative"><div id="rl-map" style="position:absolute;inset:0"></div>
+      <div class="muted" style="position:absolute;left:10px;bottom:8px;font-size:11px;background:#111317cc;padding:4px 8px;border-radius:6px">
+        <span style="color:#3d8bff">━</span> ЖД · <span style="color:#f39c12">━</span> трасса · <span style="color:#e74c3c">▢</span> запрет днём (Алматы)</div></div>
   </div>
   <div class="card" style="margin-top:14px">
-    <h3>Проекты законов и приказов, которые могут изменить цену или сроки перевозки</h3>
+    <h3>Когда отправить: цена и день выгрузки, если отправить в этот день</h3>
+    <div class="muted" style="font-size:12px;margin-bottom:6px">Тот же груз, следующие 5 недель. Серые полосы — выходные, красные —
+      праздники. Нажмите на день — пересчитать на него. <span id="fr-days-best"></span></div>
+    <div class="chart" style="height:300px"><canvas id="ch-fr-days"></canvas></div>
+  </div>
+  <div class="grid g2" style="margin-top:14px">
+    <div class="card"><h3>Пробки в городе: время на выезд и подъезд по часам</h3>
+      <div class="chart" style="height:260px"><canvas id="ch-fr-city"></canvas></div>
+      <div class="muted" id="fr-city-note" style="font-size:12px;margin-top:6px;line-height:1.5"></div></div>
+    <div class="card"><h3>Законы и решения: цена этой перевозки по месяцам</h3>
+      <div class="chart" style="height:260px"><canvas id="ch-fr-law"></canvas></div>
+      <div id="fr-law-steps" style="margin-top:8px"></div></div>
+  </div>
+  <div class="card" style="margin-top:14px">
+    <h3>Реестр законов и решений, которые калькулятор применяет по дате</h3>
+    <div class="muted" style="font-size:12px;margin-bottom:8px">«Действует» и «принят» входят в цену с даты вступления,
+      «ожидается» — ежегодная практика (весенние ограничения, даты 2027 объявят в марте), «план» и «проект» — только со
+      сценарием. Файл <code>data/rail/rules.json</code>, у каждой записи — источник и дата проверки. <span id="fr-rules-upd"></span></div>
+    <div id="fr-rules"></div>
+  </div>
+  <div class="muted" id="rl-ass" style="margin:12px 2px 0;font-size:12px;line-height:1.5"></div>
+  <div class="card" style="margin-top:14px">
+    <h3>Новые проекты законов и приказов (слежение)</h3>
     <div class="muted" style="font-size:12px;margin-bottom:8px">Портал публичного обсуждения
       <a href="https://legalacts.egov.kz" target="_blank" rel="noopener">legalacts.egov.kz</a>, проверка раз в день:
       топливо и акцизы, платные дороги, правила движения и весогабариты, перевозки грузов, ЖД и тарифы.
-      Это проекты, а не решения — в расчёт выше они не входят. <span id="rl-laws-checked"></span></div>
+      Найденный проект человек читает и, если он меняет цену, вносит в реестр выше. <span id="rl-laws-checked"></span></div>
     <div id="rl-laws"></div>
   </div>
   <div class="card" style="margin-top:14px">
@@ -1075,55 +1111,222 @@ async function loadColl() {
 }
 
 // ---------------------------------------------------------------- RAIL FREIGHT
-let RMAP = null;
-const money = x => x >= 1e6 ? fmt(x / 1e6, 1) + ' млн ₸' : int(Math.round(x / 1000) * 1000) + ' ₸';
+// A shipment on a DATE (/api/freight/plan): options with their timeline and cost, the same shipment on each of the
+// next 5 weeks, the city legs by hour (traffic), the cost month by month with the jumps the laws make, the register.
+let RMAP = null, FR = null, frPick = null, frMarkers = [], FR_RULES = [], frSeq = 0;
+const frPts = { a: null, b: null };
+const money = x => Math.abs(x) >= 1e6 ? fmt(x / 1e6, 2) + ' млн ₸' : int(Math.round(x / 1000) * 1000) + ' ₸';
+const smoney = x => (x > 0 ? '+' : x < 0 ? '−' : '') + money(Math.abs(x));
 const monthName = m => new Date(m + '-15').toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' });
+const DOW = ['пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс'];
+const dm = s => s.slice(8, 10) + '.' + s.slice(5, 7);
+const dmhm = s => dm(s) + (s.length > 10 ? ', ' + s.slice(11, 16) : '');
+const dowOf = s => DOW[(new Date(s.slice(0, 10) + 'T00:00:00Z').getUTCDay() + 6) % 7];
+const localToday = () => new Date(Date.now() + 5 * 3600000).toISOString().slice(0, 10);
+const addDays = (s, n) => { const d = new Date(s + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+const ST_COLOR = { in_force: '#1f4d2b', adopted: '#1d3a5f', expected: '#5a4520', plan: '#4a2a4a', draft: '#3a3d44' };
+const statusPill = r => `<span class="pill" style="background:${ST_COLOR[r.status] || '#333'}">${esc(r.status_ru)}</span>`;
+const FR_COLORS = ['#3d8bff', '#2ecc71', '#f39c12', '#e74c3c', '#9b59b6'];
 async function loadRail() {
-  const now = new Date(Date.now() + 5 * 3600000);
-  $('rl-m').value = now.toISOString().slice(0, 7);
+  $('fr-date').value = addDays(localToday(), 1);
   api('/api/rail/stations').then(st => { $('rl-st').innerHTML = st.map(s => `<option value="${esc(s.name)}">`).join(''); })
     .catch(() => { $('rl-msg').textContent = 'список станций не загрузился'; });
-  RMAP = new maplibregl.Map({ container: 'rl-map', center: [68, 48], zoom: 3.6,
+  RMAP = new maplibregl.Map({ container: 'rl-map', center: [72, 47], zoom: 4.2,
     style: { version: 8, sources: { base: { type: 'raster', tileSize: 256, maxzoom: 16, attribution: 'Tiles © Esri',
       tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'] } },
       layers: [{ id: 'base', type: 'raster', source: 'base' }] } });
-  RMAP.on('load', () => {
-    RMAP.addSource('route', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
-    RMAP.addLayer({ id: 'route', type: 'line', source: 'route', paint: { 'line-color': '#3d8bff', 'line-width': 4 } });
-    calcRail();
+  const empty = { type: 'FeatureCollection', features: [] };
+  RMAP.on('load', async () => {
+    RMAP.addSource('ban', { type: 'geojson', data: empty });
+    RMAP.addLayer({ id: 'ban', type: 'fill', source: 'ban', paint: { 'fill-color': '#e74c3c', 'fill-opacity': 0.15 } });
+    RMAP.addLayer({ id: 'ban-line', type: 'line', source: 'ban', paint: { 'line-color': '#e74c3c', 'line-width': 1.5 } });
+    RMAP.addSource('road', { type: 'geojson', data: empty });
+    RMAP.addLayer({ id: 'road', type: 'line', source: 'road', paint: { 'line-color': '#f39c12', 'line-width': 3, 'line-opacity': 0.85 } });
+    RMAP.addSource('route', { type: 'geojson', data: empty });
+    RMAP.addLayer({ id: 'route', type: 'line', source: 'route', paint: { 'line-color': '#3d8bff', 'line-width': 3 } });
+    await loadFreightRules();
+    calcFreight();
   });
-  $('rl-go').onclick = calcRail;
+  RMAP.on('click', e => {
+    if (!frPick) return;
+    frPts[frPick] = [+e.lngLat.lat.toFixed(5), +e.lngLat.lng.toFixed(5)];
+    frPick = null; RMAP.getCanvas().style.cursor = '';
+    calcFreight();
+  });
+  const pick = w => () => { frPick = w; RMAP.getCanvas().style.cursor = 'crosshair';
+    $('rl-msg').textContent = `нажмите на карте, где склад ${w === 'a' ? 'отправителя' : 'получателя'} (Алматы или Астана)`;
+    RMAP.fitBounds(w === 'a' ? [[76.82, 43.17], [77.07, 43.38]] : [[71.22, 51.02], [71.64, 51.26]], { padding: 20 }); };
+  $('fr-pick-a').onclick = pick('a'); $('fr-pick-b').onclick = pick('b');
+  $('fr-pick-x').onclick = () => { frPts.a = frPts.b = null; calcFreight(); };
+  $('rl-go').onclick = calcFreight;
+  ['fr-date', 'rl-c', 'fr-work', 'fr-scen'].forEach(id => { $(id).onchange = calcFreight; });
   loadRailMonthly();
   loadRailLaws();
 }
-let railMarkers = [];
-async function calcRail() {
-  const q = new URLSearchParams({ src: $('rl-src').value.trim(), dst: $('rl-dst').value.trim(),
-    tonnes: $('rl-t').value || 1, month: $('rl-m').value, cargo: $('rl-c').value });
+async function loadFreightRules() {
+  try {
+    const d = await api('/api/freight/rules');
+    FR_RULES = d.rules;
+    if (d.updated) $('fr-rules-upd').textContent = 'Файл обновлён ' + local(d.updated) + '.';
+    $('fr-rules').innerHTML = '<table><thead><tr><th>С какой даты</th><th>Статус</th><th>Что</th><th>Источник</th></tr></thead><tbody>'
+      + d.rules.map(r => `<tr><td class="nowrap">${r.every_year ? 'каждый год ' + dm(r.date) + (r.until ? '–' + dm(r.until) : '') : dm(r.date) + '.' + r.date.slice(0, 4)}</td>
+        <td>${statusPill(r)}</td><td>${esc(r.title)}<div class="muted" style="font-size:12px">${esc(r.affects)}${r.note ? ' · ' + esc(r.note) : ''}</div></td>
+        <td style="font-size:12px">${r.url ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.source)}</a>` : esc(r.source)}
+          <div class="muted">проверено ${esc(r.checked)}</div></td></tr>`).join('') + '</tbody></table>';
+    const ban = d.rules.filter(r => r.kind === 'city_ban' && r.polygon);
+    if (RMAP && RMAP.getSource('ban')) RMAP.getSource('ban').setData({ type: 'FeatureCollection', features: ban.map(r => ({ type: 'Feature',
+      geometry: { type: 'Polygon', coordinates: [r.polygon.concat([r.polygon[0]]).map(([la, lo]) => [lo, la])] } })) });
+  } catch (e) { $('fr-rules').innerHTML = '<div class="muted">реестр не загрузился</div>'; }
+}
+async function calcFreight() {
+  const q = new URLSearchParams({ src: $('rl-src').value.trim(), dst: $('rl-dst').value.trim(), tonnes: $('rl-t').value || 1,
+    date: $('fr-date').value, cargo: $('rl-c').value, work: $('fr-work').value, scenario: $('fr-scen').checked });
+  if (frPts.a) { q.set('a_lat', frPts.a[0]); q.set('a_lon', frPts.a[1]); }
+  if (frPts.b) { q.set('b_lat', frPts.b[0]); q.set('b_lon', frPts.b[1]); }
+  $('fr-pts').textContent = [frPts.a && `отправитель ${frPts.a.join(', ')}`, frPts.b && `получатель ${frPts.b.join(', ')}`].filter(Boolean).join(' · ');
   $('rl-msg').textContent = 'считаю…';
-  const r = await fetch('/api/rail/calc?' + q);
-  const d = await r.json();
+  const my = ++frSeq;                       // a slower earlier answer must not overwrite a newer one
+  let r, d;
+  try { r = await fetch('/api/freight/plan?' + q); d = await r.json(); }
+  catch (e) { if (my === frSeq) $('rl-msg').textContent = 'сервер не ответил'; return; }
+  if (my !== frSeq) return;
   if (!r.ok) { $('rl-msg').textContent = typeof d.detail === 'string' ? d.detail : 'проверьте поля формы'; return; }
-  $('rl-msg').textContent = '';
-  $('rl-title').textContent = `${d.from} → ${d.to}: ${int(d.tonnes)} т, ${monthName(d.month)}`;
-  $('rl-opt').querySelector('tbody').innerHTML = d.options.map(o => `<tr${o.mode === d.cheapest ? ' class="act"' : ''}>
-    <td>${esc(o.mode)}<div class="muted" style="font-size:12px">${int(Math.round(o.km))} км${o.parts
-      ? ` · топливо ${money(o.parts.fuel)}${o.parts.toll ? ` · платные дороги ${money(o.parts.toll)}` : ''}` : ''}</div></td>
-    <td class="n">${o.days} дн.</td><td class="n"><b>${money(o.cost[1])}</b></td>
-    <td class="n muted">${money(o.cost[0])} … ${money(o.cost[2])}</td>
-    <td>${o.mode === d.cheapest ? '<span class="pill" style="background:#1f4d2b">дешевле</span> ' : ''}${o.mode === d.fastest ? '<span class="pill" style="background:#1d3a5f">быстрее</span>' : ''}</td></tr>`).join('');
-  $('rl-risks').innerHTML = d.risks.length ? d.risks.map(x => `<div style="margin:4px 0">⚠️ ${esc(x)}</div>`).join('')
+  $('rl-msg').textContent = d.plan.traffic_error ? 'пробки не загрузились — город по свободной дороге' : '';
+  FR = d;
+  drawFreightPlan(d.plan); drawFreightMap(d.plan); drawFreightDays(d); drawFreightCity(d.plan); drawFreightLaws(d);
+}
+function drawFreightPlan(p) {
+  $('rl-title').textContent = `${p.from} → ${p.to}: ${int(p.tonnes)} т, отправка ${dm(p.date)}.${p.date.slice(0, 4)} (${dowOf(p.date)})`;
+  const rows = p.options.map((o, i) => {
+    const parts = o.kind === 'rail'
+      ? `тариф ${money(o.parts.tariff)} (×${fmt(o.parts.tariff_x, 3)} к 2025 г.)${o.parts.wait ? ` · простой вагонов ${money(o.parts.wait)}` : ''}`
+      : `топливо ${money(o.parts.fuel)} · водители ${money(o.parts.driver)}${o.parts.holiday ? ` · доплата в праздник ${money(o.parts.holiday)}` : ''}`
+        + ` · платные дороги ${money(o.parts.toll)}${o.parts.wait ? ` · простой ${money(o.parts.wait)}` : ''} · остальное ${money(o.parts.other)}`;
+    const pills = (o.mode === p.cheapest ? '<span class="pill" style="background:#1f4d2b">дешевле</span> ' : '')
+      + (o.mode === p.fastest ? '<span class="pill" style="background:#1d3a5f">быстрее</span> ' : '')
+      + (o.spring ? '<span class="pill" style="background:#5a4520">весна</span> ' : '')
+      + ((o.wait_days || o.idle_days) ? '<span class="pill" style="background:#4d2b2b">простой</span> ' : '')
+      + (o.holiday_h ? '<span class="pill" style="background:#4d2b2b">праздник</span> ' : '')
+      + ((o.ban || []).length ? '<span class="pill" style="background:#4d2b2b">ночью</span>' : '');
+    const ev = (o.events || []).map(([t, w]) => `<div><span class="muted">${t.length > 10 ? dmhm(t) : dm(t)} ${dowOf(t)}</span> — ${esc(w)}</div>`).join('');
+    return `<tr${o.mode === p.cheapest ? ' class="act"' : ''} style="cursor:pointer" onclick="document.getElementById('fr-ev-${i}').hidden ^= 1">
+      <td>${esc(o.mode)}<div class="muted" style="font-size:12px">${int(Math.round(o.km))} км</div></td>
+      <td class="nowrap">${o.depart ? (o.depart.length > 10 ? dmhm(o.depart) : dm(o.depart)) : '—'}</td>
+      <td class="nowrap">${dmhm(o.done)} ${dowOf(o.done)}</td><td class="n">${o.days} дн.</td>
+      <td class="n"><b>${money(o.cost[1])}</b><div class="muted" style="font-size:11px">${money(o.cost[0])} … ${money(o.cost[2])}</div></td>
+      <td>${pills}</td></tr>
+      <tr id="fr-ev-${i}" hidden><td colspan="6" style="font-size:12px;line-height:1.6;background:#15181d">${ev}
+        <div class="muted" style="margin-top:4px">${parts}</div></td></tr>`;
+  }).join('');
+  $('rl-opt').querySelector('tbody').innerHTML = rows;
+  $('fr-notes').innerHTML = p.notes.map(x => `<div style="margin:4px 0">📅 ${esc(x)}</div>`).join('');
+  $('rl-risks').innerHTML = p.risks.length ? p.risks.map(x => `<div style="margin:4px 0">⚠️ ${esc(x)}</div>`).join('')
     : '<div class="muted">Особых рисков в этом месяце не видно.</div>';
-  $('rl-ass').innerHTML = `ЖД ${int(Math.round(d.rail_km))} км (электрифицировано ${Math.round(d.electrified_share * 100)}%), дорога ${int(Math.round(d.road_km))} км`
-    + (d.toll_km ? `, из них платных ${int(Math.round(d.toll_km))} км` : '')
-    + (d.diesel ? `. Дизель ${fmt(d.diesel.price, 0)} ₸/л (${esc(d.diesel.kind)})` : '') + '.<br>'
-    + d.assumptions.map(x => '• ' + esc(x)).join('<br>');
-  const line = d.path.map(([la, lo]) => [lo, la]);
+  $('rl-ass').innerHTML = `ЖД ${int(Math.round(p.rail_km))} км (электрифицировано ${Math.round(p.electrified_share * 100)}%), дорога ${int(Math.round(p.road_km))} км,`
+    + ` платных ${int(Math.round(p.toll_km))} км (по OSM ${int(Math.round(p.toll_osm_km))} км${p.toll_sections.length ? ' + участки 2026 г. из реестра' : ''}).`
+    + ` МРП ${int(p.mrp)} ₸. Дизель ${fmt(p.diesel.price, 0)} ₸/л (${esc(p.diesel.kind)}). ${esc(p.work_ru)}.<br>`
+    + p.assumptions.map(x => '• ' + esc(x)).join('<br>');
+}
+function drawFreightMap(p) {
+  if (!RMAP || !RMAP.getSource('route')) return;
+  const line = p.path.map(([la, lo]) => [lo, la]), road = p.road_path.map(([la, lo]) => [lo, la]);
   RMAP.getSource('route').setData({ type: 'Feature', geometry: { type: 'LineString', coordinates: line } });
-  railMarkers.forEach(m => m.remove());
-  railMarkers = [line[0], line[line.length - 1]].map((c, i) => new maplibregl.Marker({ color: i ? '#e74c3c' : '#2ecc71' }).setLngLat(c).addTo(RMAP));
-  const b = line.reduce((bb, c) => bb.extend(c), new maplibregl.LngLatBounds(line[0], line[0]));
+  RMAP.getSource('road').setData({ type: 'Feature', geometry: { type: 'LineString', coordinates: road } });
+  frMarkers.forEach(m => m.remove());
+  frMarkers = [line[0], line[line.length - 1]].map((c, i) => new maplibregl.Marker({ color: i ? '#e74c3c' : '#2ecc71' }).setLngLat(c).addTo(RMAP));
+  ['a', 'b'].forEach(w => { if (frPts[w]) frMarkers.push(new maplibregl.Marker({ color: '#f1c40f', scale: 0.7 })
+    .setLngLat([frPts[w][1], frPts[w][0]]).setPopup(new maplibregl.Popup().setText(w === 'a' ? 'склад отправителя' : 'склад получателя')).addTo(RMAP)); });
+  if (frPick) return;
+  const b = line.concat(road).reduce((bb, c) => bb.extend(c), new maplibregl.LngLatBounds(line[0], line[0]));
   RMAP.fitBounds(b, { padding: 40, maxZoom: 9 });
+}
+const offDays = {
+  id: 'offDays', beforeDatasetsDraw(c, args, o) {
+    const days = c.config.options.plugins.offDays.days || [], x = c.scales.x, a = c.chartArea, ctx = c.ctx;
+    days.forEach((d, i) => { if (!d.off) return;
+      const w = x.getPixelForValue(1) - x.getPixelForValue(0);
+      ctx.fillStyle = d.holiday ? 'rgba(231,76,60,.16)' : 'rgba(255,255,255,.05)';
+      ctx.fillRect(x.getPixelForValue(i) - w / 2, a.top, w, a.bottom - a.top); });
+  } };
+function drawFreightDays(d) {
+  const days = d.days, keys = [];
+  const opts = d.plan.options;
+  const railKey = opts.some(o => o.rail_kind === 'wagon') ? 'ЖД, повагонно' : null;
+  if (railKey) keys.push(railKey);
+  const tr = opts.filter(o => o.kind === 'truck');
+  tr.forEach(o => { if (!keys.includes(o.truck)) keys.push(o.truck); });
+  // with warehouses working on weekdays only a day off is not a shipping day (loading moves to the next working day)
+  const closed = x => d.plan.work === 'weekdays' && x.off;
+  const sets = keys.map((k, i) => {
+    const data = days.map(x => x.options[k] && !closed(x) ? x.options[k].cost / 1e6 : null);
+    const best = data.reduce((bi, v, j) => v != null && (bi < 0 || v < data[bi] - 1e-9) ? j : bi, -1);
+    return { label: k, data, borderColor: FR_COLORS[i % FR_COLORS.length], backgroundColor: FR_COLORS[i % FR_COLORS.length],
+      pointRadius: data.map((_, j) => j === best ? 6 : 2), borderWidth: 2, tension: 0, best };
+  });
+  $('fr-days-best').innerHTML = sets.length ? '<br>Дешевле всего отправить: ' + sets.map(s => {
+    const x = days[s.best], o = x.options[s.label];
+    return `<b>${esc(s.label)}</b> — ${dm(x.date)} ${DOW[x.dow]} (${money(o.cost)}, выгрузка ${dmhm(o.done)})`; }).join('; ') + '.' : '';
+  chart('ch-fr-days', { type: 'line', data: { labels: days.map(x => `${dm(x.date)} ${DOW[x.dow]}`), datasets: sets },
+    plugins: [offDays],
+    options: { responsive: true, maintainAspectRatio: false, interaction: { mode: 'index', intersect: false },
+      onClick: (e, els) => { if (!els.length) return; $('fr-date').value = days[els[0].index].date; calcFreight(); },
+      plugins: { offDays: { days },
+        tooltip: { callbacks: {
+          title: it => { const x = days[it[0].dataIndex]; return `отправка ${dm(x.date)} ${DOW[x.dow]}` + (x.holiday ? ' — праздник' : x.off ? ' — выходной' : '')
+            + (closed(x) ? ': склад отправителя закрыт, погрузка в ближайший рабочий день' : ''); },
+          label: it => { const x = days[it.dataIndex], o = x.options[it.dataset.label];
+            return o && !closed(x) ? `${it.dataset.label}: ${money(o.cost)}, выгрузка ${dmhm(o.done)} (${o.days} дн.)${o.spring ? ', весна: полгруза' : ''}` : ''; } } } },
+      scales: { y: { title: { display: true, text: 'млн ₸' } } } } });
+}
+function drawFreightCity(p) {
+  const legs = p.legs || {}, sets = [];
+  const truck = p.options.filter(o => o.kind === 'truck').sort((a, b) => a.cost[1] - b.cost[1])[0];
+  const names = { almaty: 'Алматы', astana: 'Астана' };
+  [['origin', 'выезд из города: склад → трасса'], ['dest', 'подъезд: трасса → склад']].forEach(([k, w], i) => {
+    const L = legs[k]; if (!L) return;
+    sets.push({ label: `${names[L.city] || L.city}, ${w}`, data: L.day.minutes, backgroundColor: i ? '#9b59b6' : '#3d8bff' });
+  });
+  const ban = FR_RULES.find(r => r.kind === 'city_ban');
+  const banned = truck && (truck.ban || []).length && ban;
+  const shade = { id: 'banHours', beforeDatasetsDraw(c) { if (!banned) return;
+    const x = c.scales.x, a = c.chartArea, w = x.getPixelForValue(1) - x.getPixelForValue(0);
+    c.ctx.fillStyle = 'rgba(231,76,60,.10)';
+    for (let h = ban.hours[0]; h < ban.hours[1]; h++) c.ctx.fillRect(x.getPixelForValue(h) - w / 2, a.top, w, a.bottom - a.top); } };
+  chart('ch-fr-city', { type: 'bar', data: { labels: [...Array(24).keys()].map(h => h + ':00'), datasets: sets }, plugins: [shade],
+    options: { responsive: true, maintainAspectRatio: false, scales: { y: { title: { display: true, text: 'минут' } } } } });
+  if (!sets.length) { $('fr-city-note').textContent = 'Пробки считаем для Алматы и Астаны (там, где собираем данные); для других городов — по свободной дороге.'; return; }
+  const parts = [];
+  ['origin', 'dest'].forEach(k => { const L = legs[k]; if (!L) return;
+    const m = L.day.minutes, lo = Math.min(...m), hi = Math.max(...m), best = m.indexOf(lo), worst = m.indexOf(hi);
+    parts.push(`<b>${names[L.city] || L.city}</b> (${k === 'origin' ? 'выезд' : 'подъезд'}, ${fmt(L.km, 1)} км): ${fmt(lo, 0)}–${fmt(hi, 0)} мин`
+      + ` (без пробок ${fmt(L.free_min, 0)}), хуже всего в ${worst}:00, лучше всего в ${best}:00. Данные: ${esc(L.day.source)}.`); });
+  if (truck) parts.push(`Выбранный выезд фуры: ${dmhm(truck.depart)}, по городу ${truck.city_min[0]} мин на выезде и ${truck.city_min[1]} мин на подъезде.`);
+  if (banned) parts.push('Красные часы — запрет для грузовиков с осью > 8 т в центре Алматы (07:00–22:00): склад внутри квадрата.');
+  $('fr-city-note').innerHTML = parts.join('<br>');
+}
+function drawFreightLaws(d) {
+  const t = d.timeline, keys = [];
+  if (t.months.length && t.months[0].base['ЖД, повагонно'] != null) keys.push('ЖД, повагонно');
+  const tr = d.plan.options.find(o => o.kind === 'truck' && o.drivers === 1) || d.plan.options.find(o => o.kind === 'truck');
+  if (tr) keys.push(tr.truck);
+  const sets = [];
+  keys.forEach((k, i) => {
+    sets.push({ label: k, data: t.months.map(m => m.base[k] / 1e6), borderColor: FR_COLORS[i], backgroundColor: FR_COLORS[i], stepped: true, pointRadius: 2 });
+    sets.push({ label: k + ' — с планами и проектами', data: t.months.map(m => m.scenario[k] / 1e6), borderColor: FR_COLORS[i],
+      borderDash: [5, 4], pointRadius: 0, stepped: true, borderWidth: 1.5 });
+  });
+  chart('ch-fr-law', { type: 'line', data: { labels: t.months.map(m => monthName(m.date.slice(0, 7))), datasets: sets },
+    options: { responsive: true, maintainAspectRatio: false, interaction: { mode: 'index', intersect: false },
+      plugins: { legend: { labels: { boxWidth: 12, font: { size: 11 } } },
+        tooltip: { callbacks: { label: it => `${it.dataset.label}: ${fmt(it.raw, 2)} млн ₸` } } },
+      scales: { y: { title: { display: true, text: 'млн ₸ (15-е число, без простоя)' } } } } });
+  const steps = t.changes.filter(s => Object.values(s.delta).some(v => v) || Object.values(s.delta_scenario).some(v => v) || s.rules.some(r => r.kind === 'holidays'));
+  $('fr-law-steps').innerHTML = steps.length ? '<table><thead><tr><th>Дата</th><th>Что меняется</th>' + keys.map(k => `<th class="n">${esc(k)}</th>`).join('')
+    + '</tr></thead><tbody>' + steps.map(s => `<tr><td class="nowrap">${dm(s.date)}.${s.date.slice(0, 4)}</td>
+      <td style="font-size:12px">${s.rules.map(r => `${statusPill(r)} ${esc(r.title)}`).join('<br>')}</td>`
+      + keys.map(k => { const a = s.delta[k] || 0, b = s.delta_scenario[k] || 0;
+        return `<td class="n nowrap">${a ? smoney(a) : '0'}${b !== a ? `<div class="muted" style="font-size:11px">сценарий ${smoney(b)}</div>` : ''}</td>`; }).join('')
+      + '</tr>').join('') + '</tbody></table>' : '<div class="muted">Ближайшие 18 месяцев новых решений, меняющих цену, нет.</div>';
 }
 async function loadRailLaws() {
   const d = await api('/api/rail/laws');
