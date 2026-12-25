@@ -68,6 +68,11 @@ curl -s localhost:8002/api/horizons
 ## 4. Эксплуатация
 - Обновить код: `git pull && docker compose --profile server up -d --build`
   (лучше не в первые ~10 мин после :00 и :30 — в это время идёт сбор; перезапуск коллектора теряет максимум один срез)
+  - Сборка берёт библиотеки из кэша и занимает секунды: базовый образ в `deploy/v2.Dockerfile` закреплён по digest.
+    Если она пошла скачивать пакеты — остановить (Ctrl+C, работающий сайт она не трогает) и разобраться, почему кэш не подошёл.
+  - Перед сборкой сохранить прежний образ для отката: `docker tag almaty-traffic-v2:latest almaty-traffic-v2:prev-$(date +%F)`.
+- Обновить библиотеки — отдельный шаг, не вместе с кодом: новый digest в `deploy/v2.Dockerfile`, сборка под другим именем
+  (с сервера PyPI отдаёт 80–180 КБ/с, это десятки минут), `test_v2.py` и `test_rail.py` в новом образе, потом перезапуск.
 - Стоп/старт сбора: `docker compose stop collector` / `docker compose start collector`
 - Переобучить вручную: `docker compose exec collector python train_v2.py --days 28`
 - Бэкап (cron на хосте, раз в сутки):
