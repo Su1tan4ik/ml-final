@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -47,7 +48,19 @@ MODELS = Path(os.environ.get("MODELS_DIR", ROOT / "models_v2"))
 STATS_DAYS = 7                # dashboard aggregates use the last N days
 CONGESTED = 5.5
 LOCAL = "interval '5 hours'"  # Almaty = UTC+5 (same convention as features_v2)
-app = FastAPI(title="Kazakhstan city traffic V2")
+@asynccontextmanager
+async def _lifespan(_app):
+    """Build the country map in the background at start (~3 s), so that its first viewer does not wait."""
+    def warm():
+        try:
+            roads_network()
+        except Exception as e:                       # no road graph on this machine: the tab says so itself
+            print(f"country map not prepared: {type(e).__name__}: {e}"[:200], flush=True)
+    threading.Thread(target=warm, daemon=True).start()
+    yield
+
+
+app = FastAPI(title="Kazakhstan city traffic V2", lifespan=_lifespan)
 
 
 class CityMiddleware:
@@ -795,6 +808,121 @@ def _freight_legs(g: dict, a_pt: tuple | None, b_pt: tuple | None) -> dict:
     return out
 
 
+ROAD_STATUS_FRESH_H = 1.2             # the collector refreshes it hourly; older than this the API does it itself
+_road_status_lock = threading.Lock()
+
+
+def _road_status() -> dict | None:
+    """Closed sections and storm warnings (scripts/rail/road_status.py): the collector's file; when it is stale,
+    one request at a time refreshes it (a page never waits for it if an older file exists)."""
+    _rail()
+    import road_status
+    st = road_status.load()
+    if st and road_status.age_h(st) <= ROAD_STATUS_FRESH_H:
+        return st
+
+    def refresh():
+        with _road_status_lock:
+            try:
+                cur = road_status.load()
+                return cur if cur and road_status.age_h(cur) <= ROAD_STATUS_FRESH_H else road_status.run()
+            except Exception as e:                    # the operator's map may be down: keep the last status
+                print(f"road status: {type(e).__name__}: {e}"[:200], flush=True)
+                return road_status.load()
+    if st is None:
+        return refresh()
+    if not _road_status_lock.locked():
+        threading.Thread(target=refresh, daemon=True).start()
+    return st
+
+
+def _road_info(calculator, g: dict, day, today) -> dict:
+    """What the freight plan needs to know about the road: closures on the route now and the way round them
+    ("around"; also "detour" if the cargo is loaded — `day` — while they are expected to hold), storm warnings
+    for the first days, the weather risk for 5 days from loading."""
+    import road_status
+    import route_weather
+    st = _road_status()
+    soon, near = (day - today).days <= calculator.CLOSURE_DAYS, max(day, today)
+    closures = road_status.route_closures(g["road"], st)
+    around = calculator.detour(g, [c for c in st["closures"] if c["code"] in road_status.TRUCK_TYPES]) \
+        if any(c["stops_truck"] for c in closures) else None
+    path = (around if around and soon else g)["road"]
+    return {"today": today.isoformat(), "checked": st["checked"] if st else None, "closures": closures,
+            "around": around, "detour": around if soon else None,
+            "storm": road_status.route_storm(path, st, near, near + timedelta(days=1)) if soon else [],
+            "weather": route_weather.route_risk(path, day, day + timedelta(days=4))}
+
+
+@app.get("/api/freight/places")
+def freight_places():
+    """What «откуда» and «куда» accept: the cities of Kazakhstan with their regions, and the rail stations."""
+    network, _ = _rail()
+    from places import cities
+    try:
+        stations = sorted(network.network().stations)
+    except FileNotFoundError:
+        stations = []
+    return {"cities": [{k: c[k] for k in ("label", "region", "population", "lat", "lon")} for c in cities()],
+            "stations": stations}
+
+
+@app.get("/api/roads/status")
+def roads_status():
+    """Closed and restricted sections of the republican roads now, storm warnings by region, and how many
+    closures the history holds (since when)."""
+    import road_status
+    st = _road_status()
+    if not st:
+        raise HTTPException(503, "карта закрытий КазАвтоЖола не ответила")
+    hist = json.loads(road_status.HISTORY.read_text()) if road_status.HISTORY.exists() else {}
+    first = min((h["first_seen"] for h in hist.values()), default=None)
+    return {**st, "age_h": round(road_status.age_h(st), 1), "history": {"count": len(hist), "since": first}}
+
+
+_roads_network_gz: dict = {}
+
+
+@app.get("/api/roads/network")
+def roads_network():
+    """The country map: every road of republican significance (official register, OSM geometry), the toll
+    sections, the railway; plus the register as rows and totals by region. Built once per process, gzipped."""
+    import gzip
+    from fastapi.responses import Response
+    network, _ = _rail()
+    import roads
+    import toll
+    if not _roads_network_gz:
+        try:
+            feats = roads.network_features()
+        except FileNotFoundError:
+            raise HTTPException(503, "граф дорог не собран: scripts/rail/roads.py build")
+        try:
+            rail = network.network_features()
+        except FileNotFoundError:
+            rail = []
+        reg = roads.register()
+        osm = {r["index"]: r["osm_km"] for r in roads.network_table()}
+        by_region: dict = {}
+        for r in reg.values():
+            key = r["region"] or "основные (несколько областей)"
+            x = by_region.setdefault(key, {"region": key, "roads": 0, "km": 0.0})
+            x["roads"] += 1
+            x["km"] = round(x["km"] + r["length_km"], 1)
+        ss = toll.sections()
+        body = {"roads": {"type": "FeatureCollection", "features": feats},
+                "rail": {"type": "FeatureCollection", "features": rail},
+                "tolls": {"type": "FeatureCollection", "features": [
+                    {"type": "Feature", "properties": {k: t[k] for k in ("name", "km", "category", "since", "source")},
+                     "geometry": {"type": "MultiLineString", "coordinates": [[[lo, la] for la, lo in x] for x in t["lines"]]}} for t in ss]},
+                "register": [{"index": i, **r, "osm_km": osm.get(i, 0)} for i, r in reg.items()],
+                "totals": {"roads": len(reg), "km": round(sum(r["length_km"] for r in reg.values()), 1), "in_osm": len(feats),
+                           "tolls": len(ss), "toll_km": round(sum(t["km"] for t in ss)),
+                           "by_region": sorted(by_region.values(), key=lambda x: -x["km"])}}
+        _roads_network_gz["gz"] = gzip.compress(json.dumps(body, ensure_ascii=False).encode(), 6)
+    return Response(_roads_network_gz["gz"], media_type="application/json", headers={"Content-Encoding": "gzip"})
+
+
 @app.get("/api/freight/plan")
 def freight_plan(src: str, dst: str, tonnes: float = Query(65, gt=0, le=1_000_000),
                  day: str | None = Query(None, alias="date", pattern=r"^\d{4}-\d{2}-\d{2}$"),
@@ -821,14 +949,21 @@ def freight_plan(src: str, dst: str, tonnes: float = Query(65, gt=0, le=1_000_00
     pa = (a_lat, a_lon) if a_lat is not None and a_lon is not None else None
     pb = (b_lat, b_lon) if b_lat is not None and b_lon is not None else None
     traffic_error = None
+    try:                                             # an order for a day off is loaded on the next working day
+        road = _road_info(calculator, g, calculator.next_open(d, work, scenario), today)
+    except Exception as e:                           # the road status refines the plan; without it the plan still works
+        road, traffic_error = {"today": today.isoformat()}, f"road: {type(e).__name__}: {e}"[:200]
+    around = road.get("around")
     try:
         legs = _freight_legs(g, pa, pb)
-    except Exception as e:                           # traffic refines the plan; without it the plan still works
-        legs, traffic_error = {}, f"{type(e).__name__}: {e}"[:300]
-    plan = calculator.plan(src, dst, tonnes, d, cargo, work, scenario, legs=legs, hour=hour)
+        legs_around = _freight_legs(around, pa, pb) if around else None
+    except Exception as e:                           # the city traffic refines it too
+        legs, legs_around, traffic_error = {}, None, (traffic_error or "") + f" {type(e).__name__}: {e}"[:300]
+    plan = calculator.plan(src, dst, tonnes, d, cargo, work, scenario, legs=legs_around if road.get("detour") else legs, hour=hour, road=road)
     plan["traffic_error"] = traffic_error
     return {"today": today.isoformat(), "plan": plan,
-            "days": calculator.days(src, dst, tonnes, today + timedelta(days=1), days_ahead, cargo, work, scenario, legs),
+            "days": calculator.days(src, dst, tonnes, today + timedelta(days=1), days_ahead, cargo, work, scenario, legs,
+                                    now=(around, legs_around, today + timedelta(days=calculator.CLOSURE_DAYS)) if around else None),
             "timeline": calculator.timeline(src, dst, tonnes, today, 18, cargo)}
 
 

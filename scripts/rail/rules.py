@@ -11,8 +11,8 @@ Status of an entry and whether the price counts it:
   plan      план ведомства, приказа нет   -> only in the scenario «с планами и проектами»
   draft     проект на обсуждении          -> only in the scenario
 
-Effect kinds (effect.kind): mrp (the MRP from that date; toll rates are set in MRP), toll_section (a paid
-section the OSM road graph does not know yet), toll_factor (all truck tolls x factor), rail (a component
+Effect kinds (effect.kind): mrp (the MRP from that date; toll rates are set in MRP; the toll sections
+themselves with their start dates are in toll.py), toll_factor (all truck tolls x factor), rail (a component
 of the KTZ tariff + pct: mzhs = main network, traction = locomotives, wagon = wagons / containers; exempt
 cargo), opvr (employer pension contribution rate), holiday_pay (driver pay on public holidays), drive_limits
 (driver hours), axle_limit (seasonal limit on the axle load, every year in its window), city_ban (hours
@@ -125,10 +125,6 @@ def holiday_pay(day: date, scenario: bool = False) -> float:
 def drive_limits(day: date, scenario: bool = False) -> dict:
     rs = active(day, scenario, "drive_limits")
     return rs[0]["effect"] if rs else {"day_h": 9, "block_h": 4.5, "break_min": 45, "rest_h": 11}
-
-
-def toll_sections(day: date, scenario: bool = False) -> list[dict]:
-    return [{"id": r["id"], "title": r["title"], **r["effect"]} for r in active(day, scenario, "toll_section")]
 
 
 def band(lat: float, lon: float) -> str:
