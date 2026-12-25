@@ -120,7 +120,7 @@ LOCK="$M/.train.lock"   # directory lock (mkdir is atomic; flock is missing on m
   # freight calculator (scripts/rail, country-wide, so only here): draft laws on fuel / roads /
   # freight from legalacts.egov.kz (new ones -> Telegram) and the monthly diesel price; once a day
   if [ "$H" -eq 9 ] && [ "$MIN" -lt 30 ]; then
-    timeout 900 "$PY" ../rail/laws.py | awk 'NR <= 4'; echo "laws exit ${PIPESTATUS[0]}"
+    timeout 900 "$PY" ../rail/laws.py | awk 'NR <= 3 || /^laws/'; echo "laws exit ${PIPESTATUS[0]}"
     timeout 300 "$PY" ../rail/fuel.py fetch; echo "fuel exit $?"
   fi
 } >> "$LOG" 2>&1

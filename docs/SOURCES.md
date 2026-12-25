@@ -44,7 +44,7 @@
 |---|---|---|---|---|
 | ⏱ [Бюро нацстатистики, розничные цены](https://stat.gov.kz/ru/industries/economy/prices/spreadsheets/) | индекс цены дизеля | раз в день (файл выходит раз в месяц) | `scripts/rail/fuel.py` | `data/rail/fuel.csv` |
 | Законы, приказы, решения акиматов — ссылка в каждой записи | 24 записи: МРП, тарифы, весенние ограничения, запрет в Алматы, режим водителей | при изменении, вручную | `scripts/rail/rules.py` | `data/rail/rules.json` |
-| ⏱ [legalacts.egov.kz](https://legalacts.egov.kz/) | новые проекты НПА о топливе, дорогах, перевозках | раз в день | `scripts/rail/laws.py` | `data/rail/laws.json`, Telegram |
+| ⏱ [legalacts.egov.kz](https://legalacts.egov.kz/) | проекты НПА о топливе, дорогах, перевозках, ЖД, МРП, выходных: категория «Транспорт» и 6 министерств | раз в день | `scripts/rail/laws.py` | `data/rail/laws.json`, Telegram |
 | Рыночная ставка фуры | 600–850 ₸ за км за машину 20 т — **оценка** без официального источника | — | `calculator.py` | в коде |
 
 ## Правила доступа

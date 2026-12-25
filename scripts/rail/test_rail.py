@@ -11,7 +11,9 @@ operator's own geometry of the 2026 toll sections stands in for the road graph):
      inside the Almaty ban area makes a heavy truck leave at 22:00; where the driver sleeps
   4. closures and storm warnings laid on a route, the way round a shut road, weather risk thresholds
   5. a whole plan, the day-by-day scan and the timeline of rule changes on the synthetic route
-  6. with the OSM graphs present (data/rail/raw): a city wins over a station of the same name
+  6. draft laws: topics by title, the ministries' lists read to the end (a draft published late sits deep in them),
+     a portal that is down, drafts older than a year dropped
+  7. with the OSM graphs present (data/rail/raw): a city wins over a station of the same name
 
     cd scripts/rail && python test_rail.py
 """
@@ -22,6 +24,7 @@ from datetime import date, datetime, time, timedelta
 import numpy as np
 
 import calculator as C
+import laws as L
 import road_status as RS
 import roads as RD
 import route_weather as W
@@ -307,6 +310,57 @@ def test_plan_days_timeline():
     print("ok: plan on a date (holidays, waiting, rules), 3 weeks of days, timeline: 2027 MRP/OPVR, spring, KTZ 2028")
 
 
+def test_draft_laws():
+    yes = {"О внесении изменений в приказ «Об утверждении предельных цен на розничную реализацию нефтепродуктов»": "топливо",
+           "«Об использовании автомобильной дороги Караганда – Балхаш на платной основе»": "платные дороги",
+           "Проект приказа о внесении изменений в Правила перевозок грузов железнодорожным транспортом": "железная дорога",
+           "Проект Закона Республики Казахстан «О республиканском бюджете на 2028–2030 годы»": "МРП",
+           "О внесении изменений в постановление «Об утверждении ставок акцизов на бензин, дизельное топливо, газохол»": "топливо",
+           "О приостановлении приказов «Правила перевозок пассажиров и багажа автомобильным транспортом» и «Правила "
+           "перевозок грузов автомобильным транспортом»": "перевозки грузов",
+           "Об утверждении перечня товаров, по которым оформляют сопроводительные накладные на товары": "перевозки грузов",
+           "О переносе дней отдыха в 2027 году": "выходные дни"}
+    no = ("О районном бюджете на 2027–2029 годы", "Об оказании социальной поддержки на приобретение топлива и бензина",
+          "Об утверждении профессиональных стандартов в сфере железнодорожного транспорта",
+          "Об утверждении цен на услуги учебных заведений Министерства внутренних дел, предоставляемые на платной основе",
+          "О Протоколе к Соглашению относительно взимания платы за аэронавигационное обслуживание воздушных судов",
+          "Правила перевозок пассажиров, багажа, грузобагажа и почтовых отправлений железнодорожным транспортом",
+          "О внесении изменений в постановление «О реализации Закона «О республиканском бюджете на 2026–2028 годы»")
+    assert all(topic in L.topics(t) for t, topic in yes.items()) and not any(L.topics(t) for t in no)
+
+    now = datetime.now(L.ALMATY)
+    day = lambda back: (now - timedelta(days=back)).strftime("%d/%m/%Y")   # noqa: E731
+    card = lambda i, title, back, until=0: (                               # noqa: E731
+        f'<a class="t" href="/npa/view?id={i}">{title}</a><p>Тип НПА: <b>Приказ</b></p><p>Дата создания: <b>{day(back)}</b></p>'
+        f'<p>Публичное обсуждение до: <b>{day(until)}</b></p><a href="/npa/view?id={i}">Подробнее</a>')
+    grain = "О внесении изменений в Правила перевозок грузов автомобильным транспортом"
+    lists = {1: card(90, "Об утверждении профессиональных стандартов в сфере водного транспорта", 3),
+             2: card(80, "О реализации пилотного проекта по аутентификации пассажиров", 20),
+             3: card(70, grain, 0, -14) + card(60, "О порядке перевозки грузов в старых вагонах", 500),
+             4: card(50, "О правилах перевозки грузов прошлых лет", 700)}
+    asked = []
+    real = L._opener, L._page, L.time.sleep
+    L._opener, L.time.sleep = (lambda: None), (lambda s: None)
+    try:
+        L._page = lambda op, q, tries=2: asked.append(q["page"]) or lists.get(q["page"], "")
+        drafts = L.fetch([{"governmentId": 814}], 10)
+        assert asked == [1, 2, 3, 4], "stops at the first page with nothing of the last year"
+        d = next(x for x in drafts if x["id"] == 70)
+        assert (d["title"], d["type"], d["created"], d["deadline"]) == (grain, "Приказ", day(0), day(-14))
+        rows, new = L.merge([], drafts, now)
+        assert [x["id"] for x in rows] == [x["id"] for x in new] == [70], "published today, 3rd page; the 500-day-old one is dropped"
+        known = {**rows[0], "deadline": day(5), "found_at": "2026-12-01 09:00"}
+        stale = {"id": 1, "title": grain, "created": day(400), "found_at": now.strftime("%Y-%m-%d %H:%M")}
+        rows, new = L.merge([known, stale], drafts, now)
+        assert not new and [(x["id"], x["deadline"], x["found_at"]) for x in rows] == [(70, day(-14), "2026-12-01 09:00")]
+        asked.clear()
+        L._page = lambda op, q, tries=2: asked.append(q)
+        assert L.fetch([{"governmentId": i} for i in range(7)], 10) == [] and len(asked) == L.MAX_FAILS
+    finally:
+        L._opener, L._page, L.time.sleep = real
+    print("ok: draft laws — topics, the lists read to the end, a portal that is down, a year of history")
+
+
 def test_places_with_graphs():
     if not (RAW / "roads.npz").exists() or not (RAW / "osm_rail.json").exists():
         print("skip: no OSM graphs in data/rail/raw (roads.py build, network.py fetch)")
@@ -330,4 +384,5 @@ if __name__ == "__main__":
     test_way_round()
     test_leg_minutes()
     test_plan_days_timeline()
+    test_draft_laws()
     test_places_with_graphs()
