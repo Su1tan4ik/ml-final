@@ -353,7 +353,7 @@
   </div>
   <div class="muted" id="rl-ass" style="margin:12px 2px 0;font-size:12px;line-height:1.5"></div>
   <div class="card" style="margin-top:14px">
-    <h3>Новые проекты законов и приказов (слежение)</h3>
+    <h3>Проекты законов и приказов за 12 месяцев (слежение)</h3>
     <div class="muted" style="font-size:12px;margin-bottom:8px">Портал публичного обсуждения
       <a href="https://legalacts.egov.kz" target="_blank" rel="noopener">legalacts.egov.kz</a>, проверка раз в день:
       топливо и акцизы, платные дороги, правила движения и весогабариты, перевозки грузов, ЖД и тарифы, МРП, переносы выходных.
@@ -1467,10 +1467,12 @@ function drawFreightLaws(d) {
 async function loadRailLaws() {
   const d = await api('/api/rail/laws');
   if (d.checked) $('rl-laws-checked').textContent = 'Последняя проверка: ' + local(d.checked) + '.';
+  const today = new Date().toLocaleDateString('sv');                      // YYYY-MM-DD; the portal writes DD/MM/YYYY
+  const over = s => s && s.split('/').reverse().join('-') < today;
   $('rl-laws').innerHTML = d.drafts.length ? '<table><thead><tr><th>Проект</th><th>Тема</th><th>Кто</th><th class="n">Обсуждение до</th></tr></thead><tbody>'
     + d.drafts.map(x => `<tr><td><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title)}</a></td>
         <td>${x.topics.map(t => `<span class="pill" style="background:#2d313a">${esc(t)}</span>`).join(' ')}</td>
-        <td class="muted">${esc(x.org)}</td><td class="n">${esc(x.deadline)}</td></tr>`).join('') + '</tbody></table>'
+        <td class="muted">${esc(x.org)}</td><td class="n">${esc(x.deadline)}${over(x.deadline) ? '<div class="muted" style="font-size:11px">закончилось</div>' : ''}</td></tr>`).join('') + '</tbody></table>'
     : '<div class="muted">Пока подходящих проектов не найдено.</div>';
 }
 async function loadRailMonthly() {
