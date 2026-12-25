@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[2]
 RAW = ROOT / "data" / "rail" / "raw"
 RAIL, STATIONS = RAW / "osm_rail.json", RAW / "osm_stations.json"
 PBF = RAW / "kazakhstan-latest.osm.pbf"
-PBF_URL = "https://download.geofabrik.de/asia/kazakhstan-latest.osm.pbf"   # ~230 MB, updated daily
+PBF_URL = "https://download.geofabrik.de/asia/kazakhstan/kazakhstan-latest.osm.pbf"   # ~230 MB, updated daily
 SNAP_KM = 3.0                     # a station farther than this from the main network is not served
 STITCH_KM = 0.05                  # join a dead end to a track node this close (OSM ways that do not share a node)
 R_EARTH = 6371.0088
@@ -182,6 +182,32 @@ class Network:
 @lru_cache(maxsize=1)
 def network() -> Network:
     return Network()
+
+
+@lru_cache(maxsize=1)
+def network_features(tol_km: float = 0.5, min_km: float = 5.0) -> list[dict]:
+    """The rail network as GeoJSON for the country map: main lines (chains of at least min_km; yards and
+    sidings are shorter), electrified or not."""
+    from road_status import simplify
+    from roads import chain
+    n = network()
+    el = n.edge_elec
+    src, dst = [], []
+    for (a, b), _ in el.items():
+        if a < b and n.in_main[a]:
+            src.append(a), dst.append(b)
+    out = []
+    for elec in (1.0, 0.0):
+        k = [i for i, (a, b) in enumerate(zip(src, dst)) if el[(a, b)] == elec]
+        lines, km = [], 0.0
+        for ch in chain(np.asarray(src)[k], np.asarray(dst)[k]):
+            L = float(sum(_hav(n.lat[a], n.lon[a], n.lat[b], n.lon[b]) for a, b in zip(ch, ch[1:])))
+            if L >= min_km:
+                lines.append([[round(lo, 4), round(la, 4)] for la, lo in simplify([(n.lat[i], n.lon[i]) for i in ch], tol_km)])
+                km += L
+        out.append({"type": "Feature", "properties": {"electrified": bool(elec), "km": round(km)},
+                    "geometry": {"type": "MultiLineString", "coordinates": lines}})
+    return out
 
 
 CHECK = [("Алматы-1", "Астана-1"), ("Алматы-1", "Шымкент"), ("Алматы-1", "Достык"),

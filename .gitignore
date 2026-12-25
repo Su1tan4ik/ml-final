@@ -19,3 +19,8 @@ data/rail/fuel.csv
 data/rail/forecast.json
 data/rail/backtest.json
 data/rail/laws.json
+
+# road status is fetched on the server (scripts/rail/road_status.py)
+data/roads/status.json
+data/roads/closures_history.json
+data/roads/*.tmp

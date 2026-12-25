@@ -1,25 +1,29 @@
 """
-Draft laws and orders that may change freight costs or road load: fuel prices and excises, toll roads,
-road rules and weight limits, rail tariffs. Source: the public discussion portal legalacts.egov.kz
+Draft laws and orders that may change freight costs or road load: fuel prices and excises, toll roads, road rules
+and weight limits, rail tariffs, the MRP, moved days off. Source: the public discussion portal legalacts.egov.kz
 (every draft of a law, government decree or ministry order is posted there before adoption).
 
-Each run walks the newest drafts (the list is newest first, 5 a page) until it meets only already
-known ones, keeps those whose title matches a topic below, stores them in data/rail/laws.json and
-sends the new ones to Telegram (notify.send; silent without TG_*). A draft is not a decision: the
-calculator does not change prices from it, the list is there for a person to read.
+Each run reads the portal's lists of the transport category and of the ministries below to their end (open
+discussions, up to 7 short pages each), keeps the drafts whose title matches a topic, stores them in
+data/rail/laws.json and sends the new ones to Telegram (notify.send; silent without TG_*). The common list of all
+drafts is no use for this: it is sorted by id, and a draft is often published days after it got its id, so it
+appears ten and more pages deep.
+A draft is not a decision: the calculator does not change prices from it, the list is there for a person to read.
 
     python laws.py                 # new drafts -> laws.json (+ Telegram)
-    python laws.py --pages 40      # look further back (first run)
+    python laws.py --search        # once: also the drafts of the last 12 months whose discussion is over
     python laws.py --dry-run
 """
 from __future__ import annotations
 
 import argparse
+import gzip
 import html
 import json
 import re
 import sys
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from http.cookiejar import CookieJar
@@ -29,28 +33,43 @@ ROOT = Path(__file__).resolve().parents[2]
 LAWS = ROOT / "data" / "rail" / "laws.json"
 BASE = "https://legalacts.egov.kz"
 ALMATY = timezone(timedelta(hours=5))
-DEFAULT_PAGES = 15                 # ~75 newest drafts: 2-3 days at ~25 a day
-KEEP_DAYS = 180
+KEEP_DAYS = 365                    # drafts published earlier are dropped: adopted or forgotten by then
+# ids of the portal's own search form, 25.12.2026
+LISTS = {"Транспорт и коммуникации": {"categoryId": 806},           # every author, the akimats too (truck bans)
+         "Министерство транспорта": {"governmentId": 814},
+         "Министерство энергетики": {"governmentId": 940},           # fuel prices
+         "Министерство финансов": {"governmentId": 867},             # excises, the budget
+         "Министерство национальной экономики": {"governmentId": 776},   # the MRP, tariffs
+         "Министерство внутренних дел": {"governmentId": 670},       # road rules
+         "Министерство труда": {"governmentId": 1733738}}            # moved days off
+LIST_PAGES = 10
+MAX_FAILS = 3                      # pages that did not load: the portal is down, leave the rest for tomorrow
+# --search: words for the portal's search, which looks in closed discussions too (results by relevance, all years)
+SEARCH = ("на платной основе", "тяжеловесных", "дизельного топлива", "нефтепродуктов", "железнодорожного транспорта",
+          "железнодорожной сети", "перевозок грузов", "автомобильных дорог")
+SEARCH_PAGES = 5
 
-# topic -> title patterns (lower case, Russian; titles only — the portal's own search also matches
-# the text, so it returns district budgets for "бензин"). Checked on its search results 14.12.2026:
-# fuel excise / price caps / oil products, toll sections "на платной основе", heavy-vehicle permits,
-# freight rules; not caught: district budgets, passenger fares, a street named Железнодорожная.
-# On ~1000 drafts (to 14.12.2026) 1 hit: retail price caps on oil products ("предельные цены" alone
-# also caught medicine price caps, so the fuel topic needs a fuel word).
+# topic -> title patterns (lower case, Russian; titles only — the portal's own search also matches the text, so it
+# returns district budgets for "бензин"). Checked 25.12.2026 on the 18 titles the first version of these patterns
+# caught in 12 months of drafts: 11 are kept (excises, export duties on fuel, orders 612 and 546, road rules, transit),
+# dropped are paid courses, air navigation charges, uniforms, tax secrecy, passenger rules, an import ban on wheat.
 TOPICS = {
     "топливо": [r"бензин", r"дизельн", r"нефтепродукт", r"горюче-смазочн", r"\bгсм\b", r"моторн\w* топлив"],
-    "платные дороги": [r"на платной основе", r"платн\w* (автомобильн\w* )?дорог", r"взимани\w* плат",
-                       r"плат\w* за проезд"],
+    "платные дороги": [r"дорог.{0,250}на платной основе", r"платн\w* (автомобильн\w* )?дорог",
+                       r"взимани\w* плат.{0,80}(?:дорог|проезд)", r"плат\w* за проезд"],
     "дороги и движение": [r"тяжеловесн", r"крупногабаритн", r"весогабарит", r"дорожн\w* движени",
                           r"автомобильн\w* дорог\w*(?: общего пользования)? республиканского значения"],
     "перевозки грузов": [r"перевоз\w* (?:пассажиров и )?груз", r"грузов\w* перевоз", r"транзит", r"логистик",
-                         r"экспедир", r"вывоз\w* нефтепродукт"],
+                         r"экспедир", r"вывоз\w* нефтепродукт", r"транспортн\w* накладн", r"накладн\w* на товар"],
     "железная дорога": [r"железнодорожн\w* (?:транспорт|перевоз|пут|сет|станц)", r"магистральн\w* железнодорожн",
                         r"\bвагон", r"\bктж\b", r"тариф\w* .{0,60}железнодорожн"],
+    "МРП": [r"^\W*(?:проект закона\W+(?:республики казахстан\W+)?)?о республиканском бюджете на"],
+    "выходные дни": [r"перенос\w* (?:дн\w+ отдыха|выходн)"],
 }
-EXCLUDE = [r"социальн\w* (?:поддержк|помощ)", r"специалист\w* государственн", r"\bбюджет", r"переименовани",
-           r"топливно-энергетическ"]
+EXCLUDE = [r"социальн\w* (?:поддержк|помощ)", r"специалист\w* государственн", r"(?<!республиканском )\bбюджет",
+           r"переименовани", r"топливно-энергетическ", r"профессиональн\w* стандарт", r"натуральн\w* норм",
+           r"налогов\w* тайн", r"расследовани", r"запрет\w* на ввоз",
+           r"^(?!.*\bгруз(?!обагаж)).*пассажир"]                    # passengers only, no freight in the title
 
 
 def _opener():
@@ -60,13 +79,18 @@ def _opener():
     return op
 
 
-def _page(op, pg: int, tries: int = 3) -> str | None:
-    """One list page; the portal is slow at times (1.3 MB a page): retries, None if it stays down."""
+def _page(op, query: dict, tries: int = 2) -> str | None:
+    """One page of a list or of the search; the portal is slow at times: one more try, None if it stays down.
+    Compressed it is 86 KB instead of 1.2 MB."""
+    req = urllib.request.Request(f"{BASE}/list?{urllib.parse.urlencode(query)}", headers={"Accept-Encoding": "gzip"})
     for k in range(tries):
         try:
-            return op.open(f"{BASE}/list?page={pg}", timeout=90).read().decode("utf-8", "replace")
-        except OSError as e:                      # timeouts, resets, HTTP errors
-            print(f"  page {pg}: {type(e).__name__} ({k + 1}/{tries})", flush=True)
+            with op.open(req, timeout=45) as r:
+                body = r.read()
+                return (gzip.decompress(body) if r.headers.get("Content-Encoding") == "gzip" else body).decode(
+                    "utf-8", "replace")
+        except (OSError, EOFError) as e:          # timeouts, resets, HTTP errors, a cut page
+            print(f"  {query}: {type(e).__name__} ({k + 1}/{tries})", flush=True)
             time.sleep(10 * (k + 1))
     return None
 
@@ -100,41 +124,63 @@ def topics(title: str) -> list[str]:
     return [k for k, pats in TOPICS.items() if any(re.search(p, t) for p in pats)]
 
 
-def load() -> dict:
-    """{"seen": ids already looked at (matching or not), "drafts": the matching drafts, newest first}"""
-    return json.loads(LAWS.read_text()) if LAWS.exists() else {"seen": [], "drafts": []}
+def load() -> list[dict]:
+    """The matching drafts found so far, newest first."""
+    return json.loads(LAWS.read_text())["drafts"] if LAWS.exists() else []
 
 
-def run(pages: int = DEFAULT_PAGES, dry_run: bool = False) -> list[dict]:
-    state = load()
-    old = state["drafts"]
-    known = set(state["seen"]) | {d["id"] for d in old}
-    seen_all = set(known)
-    op = _opener()
-    new, quiet = [], 0
-    for pg in range(1, pages + 1):
-        page = _page(op, pg)
-        if page is None:                          # keep what was found; the next run goes on from there
-            break
-        drafts = parse_page(page)
-        if not drafts:
-            break
-        fresh = [d for d in drafts if d["id"] not in seen_all]
-        seen_all |= {d["id"] for d in drafts}
-        for d in fresh:
-            tp = topics(d["title"])
-            if tp:
-                new.append({**d, "topics": tp, "found_at": datetime.now(ALMATY).strftime("%Y-%m-%d %H:%M")})
-        quiet = 0 if fresh else quiet + 1
-        if quiet >= 2 and known:                  # two pages of known drafts: caught up
-            break
-        time.sleep(1)
+def published(d: dict) -> str:
+    """Date of a draft as YYYY-MM-DD (the portal writes 25/12/2026), or the day we found it."""
+    m = re.match(r"(\d{2})/(\d{2})/(\d{4})", d.get("created") or "")
+    return f"{m[3]}-{m[2]}-{m[1]}" if m else d.get("found_at", "")[:10]
+
+
+def merge(old: list[dict], drafts: list[dict], now: datetime) -> tuple[list[dict], list[dict]]:
+    """(all matching drafts of the last KEEP_DAYS, the new ones among them), newest first. The topics are worked out
+    again for the stored ones, so a corrected pattern also cleans the list."""
+    cutoff = (now - timedelta(days=KEEP_DAYS)).strftime("%Y-%m-%d")
+    found = {d["id"]: d["found_at"] for d in old}
+    rows = {}
+    for d in [*old, *drafts]:                     # a known draft read again: its deadline may have moved
+        tp = topics(d["title"])
+        d = {**d, "topics": tp, "found_at": found.get(d["id"], now.strftime("%Y-%m-%d %H:%M"))}
+        if tp and published(d) >= cutoff:
+            rows[d["id"]] = d
+    out = sorted(rows.values(), key=lambda d: (published(d), d["id"]), reverse=True)
+    return out, [d for d in out if d["id"] not in found]
+
+
+def fetch(queries: list[dict], pages: int) -> list[dict]:
+    """Drafts of each query, page by page until an empty page or one with nothing of the last KEEP_DAYS (lists only:
+    the search is not sorted by date)."""
     cutoff = (datetime.now(ALMATY) - timedelta(days=KEEP_DAYS)).strftime("%Y-%m-%d")
-    keep = [d for d in old if d.get("found_at", "") >= cutoff]
-    rows = sorted(new + keep, key=lambda d: d["id"], reverse=True)
-    if not dry_run:
+    op, out, fails = _opener(), [], 0
+    for q in queries:
+        for pg in range(1, pages + 1):
+            page = _page(op, {**q, "page": pg})
+            if page is None:
+                fails += 1
+                if fails >= MAX_FAILS:
+                    print("  the portal does not answer, stopped", flush=True)
+                    return out
+                break
+            drafts = parse_page(page)
+            out += drafts
+            if not drafts or ("searchValue" not in q and all(published(d) < cutoff for d in drafts)):
+                break
+            time.sleep(1)
+    return out
+
+
+def run(search: bool = False, dry_run: bool = False) -> list[dict]:
+    drafts = fetch([{"searchValue": w} for w in SEARCH], SEARCH_PAGES) if search else fetch([*LISTS.values()], LIST_PAGES)
+    rows, new = merge(load(), drafts, datetime.now(ALMATY))
+    if drafts and not dry_run:                    # nothing read = no check: the file keeps the time of the last one
         LAWS.parent.mkdir(parents=True, exist_ok=True)
-        LAWS.write_text(json.dumps({"seen": sorted(seen_all)[-3000:], "drafts": rows}, ensure_ascii=False, indent=1))
+        tmp = LAWS.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"drafts": rows}, ensure_ascii=False, indent=1))
+        tmp.replace(LAWS)
+    print(f"laws: {len(drafts)} drafts read, {len(new)} new on our topics, {len(rows)} kept")
     return new
 
 
@@ -151,15 +197,14 @@ def notify(new: list[dict]) -> None:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--pages", type=int, default=DEFAULT_PAGES)
+    ap.add_argument("--search", action="store_true", help="closed discussions of the last 12 months, no Telegram")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--no-notify", action="store_true")
     a = ap.parse_args()
-    new = run(a.pages, a.dry_run)
-    print(f"laws: {len(new)} new matching drafts")
+    new = run(a.search, a.dry_run)
     for d in new:
-        print(f"  {d['id']} [{', '.join(d['topics'])}] {d['title'][:150]} | {d['org']} | до {d['deadline']}")
-    if not a.dry_run and not a.no_notify:
+        print(f"  {d['id']} {published(d)} [{', '.join(d['topics'])}] {d['title'][:150]} | {d['org']} | до {d['deadline']}")
+    if not (a.dry_run or a.no_notify or a.search):
         notify(new)
 
 

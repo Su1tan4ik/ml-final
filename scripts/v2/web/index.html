@@ -15,15 +15,17 @@
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
                font-family: -apple-system, system-ui, "Segoe UI", sans-serif; font-size: 14px; }
-  header { height: 48px; display: flex; align-items: center; gap: 4px; padding: 0 14px; border-bottom: 1px solid var(--line);
-           background: #15171c; overflow-x: auto; }
+  body { display: flex; flex-direction: column; }
+  header { flex: none; min-height: 48px; display: flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 4px 14px;
+           border-bottom: 1px solid var(--line); background: #15171c; }
   header h1 { font-size: 15px; margin: 0 16px 0 0; white-space: nowrap; }
   header h1 select { font-size: 14px; font-weight: 600; padding: 2px 6px; margin: 0 2px; }
-  header button.tab { background: none; border: 0; color: var(--muted); padding: 8px 12px; border-radius: 8px; cursor: pointer;
+  header button.tab { background: none; border: 0; color: var(--muted); padding: 8px 10px; border-radius: 8px; cursor: pointer;
                       font-size: 14px; white-space: nowrap; }
   header button.tab.on { color: var(--text); background: #252a33; }
-  header .status { margin-left: auto; color: var(--muted); font-size: 12px; white-space: nowrap; }
-  main { height: calc(100% - 48px); }
+  header .status { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: right; color: var(--muted);
+                   font-size: 12px; white-space: nowrap; }
+  main { flex: 1; min-height: 0; }
   section { display: none; height: 100%; overflow-y: auto; padding: 18px 22px 40px; }
   section.on { display: block; }
   #tab-map { padding: 0; position: relative; }
@@ -41,6 +43,7 @@
   .grid { display: grid; gap: 14px; }
   .g4 { grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); }
   .g2 { grid-template-columns: repeat(auto-fill, minmax(460px, 1fr)); }
+  #tab-rail .g2 { grid-template-columns: repeat(auto-fit, minmax(min(560px, 100%), 1fr)); }   /* the table of options needs the width */
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
   .stat .v { font-size: 26px; font-weight: 600; margin-top: 4px; }
   .stat .l { color: var(--muted); font-size: 12px; }
@@ -91,8 +94,9 @@
   <button class="tab" data-tab="recs">Рекомендации</button>
   <button class="tab" data-tab="coll">Сбор данных</button>
   <button class="tab" data-tab="rail">Грузоперевозки</button>
+  <button class="tab" data-tab="roads">Дороги Казахстана</button>
   <button class="tab" data-tab="arch">Архитектура</button>
-  <div class="status" id="status"></div>
+  <div class="status" id="status"><span id="st-health"></span><span id="st-last"></span></div>
 </header>
 <main>
 
@@ -286,7 +290,7 @@
 <!-- ============================ RAIL FREIGHT ============================ -->
 <section id="tab-rail">
   <h2>Грузоперевозки между городами — дешевле, быстрее и в какой день</h2>
-  <p class="sub">Для компании: откуда, куда, сколько тонн и <b>в какой день</b> → варианты по железной дороге (повагонно,
+  <p class="sub">Для компании, <b>между любыми городами Казахстана</b>: откуда, куда, сколько тонн и <b>в какой день</b> → варианты по железной дороге (повагонно,
     в контейнерах, целым поездом) и грузовиками (до 5 т, до 10 т, фура 20 т с одним или двумя водителями): когда выехать,
     когда груз будет выгружен и сколько это стоит. В расчёте — <b>праздники и выходные</b> (склады закрыты, простой,
     доплата водителю), <b>пробки</b> в Алматы и Астане на час выезда и подъезда (наши ML-прогнозы), <b>законы и решения</b>
@@ -296,8 +300,8 @@
     (точные ставки зависят от класса груза и типа вагона — расчёт в кабинете клиента КТЖ); сроки ЖД — нормативные;
     подвоз до станции не учтён. Каждое правило в расчёте — со ссылкой на источник (реестр внизу).</div>
   <div class="card" style="display:flex;flex-wrap:wrap;gap:10px 14px;align-items:flex-end">
-    <label>Откуда<br><input id="rl-src" list="rl-st" value="Алматы-1" style="width:200px"></label>
-    <label>Куда<br><input id="rl-dst" list="rl-st" value="Астана-1" style="width:200px"></label>
+    <label>Откуда — город или станция<br><input id="rl-src" list="rl-st" value="Алматы" style="width:200px"></label>
+    <label>Куда<br><input id="rl-dst" list="rl-st" value="Астана" style="width:200px"></label>
     <label>Тонн<br><input id="rl-t" type="number" min="1" step="1" value="120" style="width:90px"></label>
     <label>Дата отправки<br><input id="fr-date" type="date"></label>
     <label>Груз<br><select id="rl-c"><option value="general">общий</option><option value="food">продукты питания</option>
@@ -318,11 +322,13 @@
       <table id="rl-opt"><thead><tr><th>Вариант</th><th>Выезд</th><th>Выгружено</th><th class="n">Срок</th>
         <th class="n">Цена (оценка)</th><th></th></tr></thead><tbody></tbody></table>
       <div class="muted" style="font-size:12px;margin-top:6px">Нажмите на строку — хронология рейса и из чего складывается цена.</div>
+      <div id="fr-road" style="margin-top:12px"></div>
       <div id="fr-notes" style="margin-top:12px"></div>
       <div id="rl-risks" style="margin-top:8px"></div></div>
     <div class="card" style="padding:0;overflow:hidden;min-height:420px;position:relative"><div id="rl-map" style="position:absolute;inset:0"></div>
       <div class="muted" style="position:absolute;left:10px;bottom:8px;font-size:11px;background:#111317cc;padding:4px 8px;border-radius:6px">
-        <span style="color:#3d8bff">━</span> ЖД · <span style="color:#f39c12">━</span> трасса · <span style="color:#e74c3c">▢</span> запрет днём (Алматы)</div></div>
+        <span style="color:#3d8bff">━</span> ЖД · <span style="color:#f39c12">━</span> трасса · <span style="color:#ff4d4d">━</span> закрыто сейчас ·
+        🛏 ночёвка · <span style="color:#e74c3c">▢</span> запрет днём (Алматы)</div></div>
   </div>
   <div class="card" style="margin-top:14px">
     <h3>Когда отправить: цена и день выгрузки, если отправить в этот день</h3>
@@ -347,10 +353,10 @@
   </div>
   <div class="muted" id="rl-ass" style="margin:12px 2px 0;font-size:12px;line-height:1.5"></div>
   <div class="card" style="margin-top:14px">
-    <h3>Новые проекты законов и приказов (слежение)</h3>
+    <h3>Проекты законов и приказов за 12 месяцев (слежение)</h3>
     <div class="muted" style="font-size:12px;margin-bottom:8px">Портал публичного обсуждения
       <a href="https://legalacts.egov.kz" target="_blank" rel="noopener">legalacts.egov.kz</a>, проверка раз в день:
-      топливо и акцизы, платные дороги, правила движения и весогабариты, перевозки грузов, ЖД и тарифы.
+      топливо и акцизы, платные дороги, правила движения и весогабариты, перевозки грузов, ЖД и тарифы, МРП, переносы выходных.
       Найденный проект человек читает и, если он меняет цену, вносит в реестр выше. <span id="rl-laws-checked"></span></div>
     <div id="rl-laws"></div>
   </div>
@@ -360,6 +366,32 @@
     <div class="chart" style="height:320px"><canvas id="ch-rail"></canvas></div>
     <div class="muted" id="rl-foot" style="margin-top:8px;font-size:12px;line-height:1.5"></div>
   </div>
+</section>
+
+<!-- ============================ ROADS OF KAZAKHSTAN ============================ -->
+<section id="tab-roads">
+  <h2>Дороги Казахстана: республиканские трассы, железная дорога и что закрыто сейчас</h2>
+  <p class="sub">Все дороги республиканского значения из официального перечня (приказ Минтранса от 29.10.2024 № 351) на карте
+    OpenStreetMap, 28 платных участков КазАвтоЖола, железнодорожная сеть и ограничения движения с карты КазАвтоЖола —
+    обновляются раз в час. По этой сети калькулятор строит маршрут и считает срок, плату и риски.</p>
+  <div class="grid g4" id="rd-stats"></div>
+  <div class="card" style="padding:0;overflow:hidden;position:relative;margin-top:14px"><div id="rd-map" style="height:600px"></div>
+    <div style="position:absolute;left:10px;top:10px;background:#111317e6;padding:8px 12px;border-radius:8px;font-size:12px;line-height:1.9">
+      <label><input type="checkbox" id="rd-l-main" checked> <span style="color:#3d8bff">━</span> основные трассы (KAZ01–23)</label><br>
+      <label><input type="checkbox" id="rd-l-branch" checked> <span style="color:#7fb2ff">━</span> ответвления (KZ…)</label><br>
+      <label><input type="checkbox" id="rd-l-tolls"> <span style="color:#f1c40f">━</span> платные участки</label><br>
+      <label><input type="checkbox" id="rd-l-rail"> <span style="color:#b07cff">━</span> железная дорога</label><br>
+      <label><input type="checkbox" id="rd-l-closed" checked> <span style="color:#ff4d4d">━</span> закрыто / ограничено сейчас</label><br>
+      <label><input type="checkbox" id="rd-l-storm"> <span style="color:#f39c12">▢</span> штормовые предупреждения</label></div>
+    <div class="muted" style="position:absolute;left:10px;bottom:8px;font-size:11px;background:#111317cc;padding:4px 8px;border-radius:6px">Нажмите на дорогу — номер, название, длина. ЖД: пунктир — без электротяги.</div></div>
+  <div class="grid g2" style="margin-top:14px">
+    <div class="card"><h3>Закрыто и ограничено сейчас</h3><div class="muted" id="rd-checked" style="font-size:12px;margin-bottom:6px"></div>
+      <div id="rd-closed"></div></div>
+    <div class="card"><h3>По областям</h3><div id="rd-regions"></div></div>
+  </div>
+  <div class="card" style="margin-top:14px"><h3>Все дороги республиканского значения</h3>
+    <input id="rd-find" placeholder="номер, город или пункт пропуска — например, Хоргос" style="width:360px;max-width:100%;margin:4px 0 10px">
+    <div id="rd-table" style="max-height:460px;overflow:auto"></div></div>
 </section>
 
 <!-- ============================ ARCHITECTURE ============================ -->
@@ -441,12 +473,13 @@ const dataNote = (slots, what) => {
 
 // ---------------------------------------------------------------- tabs
 const loaded = {};
-const loaders = { dash: loadDash, fc: loadFc, models: loadModels, recs: loadRecs, coll: loadColl, check: loadCheck, closures: loadClosures, rail: loadRail };
+const loaders = { dash: loadDash, fc: loadFc, models: loadModels, recs: loadRecs, coll: loadColl, check: loadCheck, closures: loadClosures, rail: loadRail, roads: loadRoads };
 function show(tab) {
   document.querySelectorAll('header .tab').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
   document.querySelectorAll('main section').forEach(s => s.classList.toggle('on', s.id === 'tab-' + tab));
   if (tab === 'map') requestAnimationFrame(() => map.resize());
   if (tab === 'rail' && RMAP) requestAnimationFrame(() => RMAP.resize());
+  if (tab === 'roads' && KMAP) requestAnimationFrame(() => KMAP.resize());
   if (loaders[tab] && !loaded[tab]) { loaded[tab] = true; loaders[tab]().catch(e => { loaded[tab] = false; console.error(e); }); }
   history.replaceState(null, '', '#' + tab);
 }
@@ -711,18 +744,17 @@ function showOnMap(lat, lon, edgeIds) {
 
 // ---------------------------------------------------------------- status line
 api('/api/summary').then(s => {
-  $('status').textContent = s.last ? `последний срез ${local(s.last)} · ${s.slots} срезов` : '';
+  $('st-last').textContent = $('st-last').title = s.last ? `последний срез ${local(s.last)} · ${s.slots} срезов` : '';
   window.SUMMARY = s;
 });
-// pipeline health (/api/health): a mark next to the status line only when something is wrong
+// pipeline health (/api/health): a mark before the status line only when something is wrong
 api('/api/health').then(h => {
   if (h.status === 'ok') return;
   const bad = h.checks.filter(c => c.status !== 'ok');
-  const el = document.createElement('span');
-  el.textContent = h.status === 'fail' ? ' · ❌ сбой' : ' · ⚠️ проверить';
+  const el = $('st-health');
+  el.textContent = h.status === 'fail' ? '❌ сбой · ' : '⚠️ проверить · ';
   el.title = bad.map(c => `${c.name}: ${c.detail}`).join('\n');
   el.style.cursor = 'help';
-  $('status').appendChild(el);
 }).catch(() => {});
 
 // ---------------------------------------------------------------- DASHBOARD
@@ -1110,6 +1142,80 @@ async function loadColl() {
     <td class="n">${+r.seconds > 0 ? r.seconds : '—'}</td><td class="muted">${esc(r.note || '')}</td></tr>`).join('');
 }
 
+// ---------------------------------------------------------------- ROADS OF KAZAKHSTAN
+// The country map: /api/roads/network (official register on OSM geometry, tolls, rail) + /api/roads/status (closures
+// and storm warnings now). Map layers are switched by the checkboxes; a table row zooms to its road.
+let KMAP = null;
+const CLOSE_COLOR = { 1: '#ff4d4d', 2: '#ff9f40', 3: '#ffd166', 4: '#4da3ff', 5: '#b07cff' };
+async function loadRoads() {
+  const [net, st] = await Promise.all([api('/api/roads/network'), api('/api/roads/status').catch(() => null)]);
+  const t = net.totals, cl = st ? st.closures : [], stormy = st ? new Set(st.storm.map(w => w.region_id)).size : 0;
+  $('rd-stats').innerHTML = stat('Дороги республиканского значения', int(t.roads), `${int(Math.round(t.km))} км; на карте ${t.in_osm}`)
+    + stat('Платные участки', int(t.tolls), `${int(t.toll_km)} км, все у КазАвтоЖола`)
+    + stat('Закрыто или ограничено сейчас', st ? int(cl.length) : '—', st ? `из них для фур: ${cl.filter(c => c.code <= 3).length}` : 'карта КазАвтоЖола не ответила')
+    + stat('Штормовые предупреждения', st ? int(stormy) : '—', 'областей, Казгидромет');
+  $('rd-checked').textContent = st ? `Проверено ${local(st.checked)}. Источник — карта КазАвтоЖола. Всего замечено закрытий`
+    + (st.history.since ? ` с ${st.history.since.slice(8, 10)}.${st.history.since.slice(5, 7)}` : '') + `: ${int(st.history.count)}.` : '';
+  $('rd-closed').innerHTML = cl.length ? '<table><thead><tr><th>Участок</th><th>Что</th><th>Почему</th><th>С</th></tr></thead><tbody>'
+    + cl.map((c, i) => `<tr style="cursor:pointer" data-i="${i}"><td>${esc(c.name)}</td><td><span class="pill" style="background:${CLOSE_COLOR[c.code]}33;color:${CLOSE_COLOR[c.code]}">${esc(c.type)}</span></td>
+      <td>${esc(c.reasons.join(', ') || '—')}</td><td class="nowrap">${c.since ? c.since.slice(8, 10) + '.' + c.since.slice(5, 7) + ' ' + c.since.slice(11, 16) : '—'}</td></tr>`).join('') + '</tbody></table>'
+    : '<div class="muted">Сейчас ограничений нет.</div>';
+  $('rd-regions').innerHTML = '<table><thead><tr><th>Область</th><th class="n">Дорог</th><th class="n">Км</th></tr></thead><tbody>'
+    + t.by_region.map(r => `<tr><td>${esc(r.region)}</td><td class="n">${r.roads}</td><td class="n">${int(Math.round(r.km))}</td></tr>`).join('') + '</tbody></table>';
+  const table = q => { const w = q.trim().toLowerCase();
+    const rows = net.register.filter(r => !w || (r.index + ' ' + r.name + ' ' + r.region).toLowerCase().includes(w));
+    $('rd-table').innerHTML = '<table><thead><tr><th>Номер</th><th>Дорога</th><th>Область</th><th class="n">Км</th></tr></thead><tbody>'
+      + rows.map(r => `<tr style="cursor:pointer" data-r="${esc(r.index)}"><td class="nowrap"><b>${esc(r.index)}</b></td><td>${esc(r.name)}</td><td>${esc(r.region || 'несколько')}</td><td class="n">${int(Math.round(r.length_km))}</td></tr>`).join('')
+      + '</tbody></table>' + (rows.length ? '' : '<div class="muted">Ничего не найдено.</div>');
+    $('rd-table').querySelectorAll('tr[data-r]').forEach(tr => tr.onclick = () => zoomTo(net.roads.features.find(f => f.properties.index === tr.dataset.r))); };
+  $('rd-find').oninput = e => table(e.target.value);
+  table('');
+  const fc = f => ({ type: 'FeatureCollection', features: f });
+  const closureLine = (c, i) => ({ type: 'Feature', properties: { i, name: c.name, type: c.type, why: c.reasons.join(', '), color: CLOSE_COLOR[c.code] },
+    geometry: { type: 'MultiLineString', coordinates: c.lines.map(l => l.map(([la, lo]) => [lo, la])) } });
+  const seen = {}, stormF = st ? st.storm.filter(w => !seen[w.region_id] && (seen[w.region_id] = 1)).map(w => ({ type: 'Feature',
+    properties: { text: st.storm.filter(x => x.region_id === w.region_id).map(x => x.text).join('\n\n') },
+    geometry: { type: 'MultiPolygon', coordinates: w.poly.map(r => [r.map(([la, lo]) => [lo, la])]) } })) : [];
+  KMAP = new maplibregl.Map({ container: 'rd-map', bounds: [[46.4, 40.5], [87.4, 55.6]], fitBoundsOptions: { padding: 10 },
+    style: { version: 8, sources: { base: { type: 'raster', tileSize: 256, maxzoom: 16, attribution: 'Tiles © Esri · © OpenStreetMap · КазАвтоЖол',
+      tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'] } },
+      layers: [{ id: 'base', type: 'raster', source: 'base' }] } });
+  KMAP.on('load', () => {
+    const add = (id, data, layers) => { KMAP.addSource(id, { type: 'geojson', data }); layers.forEach(l => KMAP.addLayer({ source: id, ...l })); };
+    add('storm', fc(stormF), [{ id: 'storm', type: 'fill', paint: { 'fill-color': '#f39c12', 'fill-opacity': 0.12, 'fill-outline-color': '#f39c12' } }]);
+    add('rail', net.rail, [{ id: 'rail', type: 'line', filter: ['==', ['get', 'electrified'], true], paint: { 'line-color': '#b07cff', 'line-width': 1.6 } },
+      { id: 'rail-d', type: 'line', filter: ['==', ['get', 'electrified'], false], paint: { 'line-color': '#b07cff', 'line-width': 1.2, 'line-dasharray': [3, 2] } }]);
+    add('rr', net.roads, [{ id: 'branch', type: 'line', filter: ['==', ['get', 'kind'], 'branch'], paint: { 'line-color': '#7fb2ff', 'line-width': 1.4 } },
+      { id: 'main', type: 'line', filter: ['==', ['get', 'kind'], 'main'], paint: { 'line-color': '#3d8bff', 'line-width': 2.6 } }]);
+    add('tolls', net.tolls, [{ id: 'tolls', type: 'line', paint: { 'line-color': '#f1c40f', 'line-width': 3.2 } }]);
+    add('closed', fc(cl.map(closureLine)), [{ id: 'closed', type: 'line', paint: { 'line-color': ['get', 'color'], 'line-width': 6 } }]);
+    const LAYERS = { main: ['main'], branch: ['branch'], tolls: ['tolls'], rail: ['rail', 'rail-d'], closed: ['closed'], storm: ['storm'] };
+    Object.entries(LAYERS).forEach(([k, ids]) => { const box = $('rd-l-' + k);
+      const set = () => ids.forEach(id => KMAP.setLayoutProperty(id, 'visibility', box.checked ? 'visible' : 'none'));
+      box.onchange = set; set(); });
+    // one popup per click: the topmost layer under the pointer answers
+    const HTML = { closed: q => `<b>${esc(q.type)}</b><br>${esc(q.name)}${q.why ? '<br>' + esc(q.why) : ''}`,
+      tolls: q => `<b>${esc(q.name)}</b><br>${int(Math.round(q.km))} км, категория ${esc(q.category)}${q.since && q.since !== 'null' ? '<br>платная с ' + esc(q.since) : ''}`,
+      main: q => `<b>${esc(q.index)}</b> ${esc(q.name)}<br>${int(Math.round(q.length_km))} км${q.region ? ', ' + esc(q.region) : ''}`,
+      storm: q => esc(q.text).replace(/\n/g, '<br>') };
+    HTML.branch = HTML.main;
+    const order = ['closed', 'tolls', 'main', 'branch', 'storm'];
+    KMAP.on('click', e => { const f = KMAP.queryRenderedFeatures(e.point, { layers: order }).sort((a, b) => order.indexOf(a.layer.id) - order.indexOf(b.layer.id))[0];
+      if (f) new maplibregl.Popup({ maxWidth: '340px' }).setLngLat(e.lngLat)
+        .setHTML(`<div style="color:#111;max-height:240px;overflow:auto">${HTML[f.layer.id](f.properties)}</div>`).addTo(KMAP); });
+    order.slice(0, 4).forEach(id => { KMAP.on('mouseenter', id, () => { KMAP.getCanvas().style.cursor = 'pointer'; });
+      KMAP.on('mouseleave', id, () => { KMAP.getCanvas().style.cursor = ''; }); });
+  });
+  $('rd-closed').querySelectorAll('tr[data-i]').forEach(tr => tr.onclick = () => zoomTo(closureLine(cl[+tr.dataset.i], 0)));
+}
+function zoomTo(f) {
+  if (!f || !KMAP) return;
+  const c = f.geometry.coordinates.flat();
+  if (!c.length) return;
+  KMAP.fitBounds(c.reduce((bb, x) => bb.extend(x), new maplibregl.LngLatBounds(c[0], c[0])), { padding: 50, maxZoom: 9 });
+  $('rd-map').scrollIntoView({ block: 'center' });
+}
+
 // ---------------------------------------------------------------- RAIL FREIGHT
 // A shipment on a DATE (/api/freight/plan): options with their timeline and cost, the same shipment on each of the
 // next 5 weeks, the city legs by hour (traffic), the cost month by month with the jumps the laws make, the register.
@@ -1128,9 +1234,10 @@ const ST_COLOR = { in_force: '#1f4d2b', adopted: '#1d3a5f', expected: '#5a4520',
 const statusPill = r => `<span class="pill" style="background:${ST_COLOR[r.status] || '#333'}">${esc(r.status_ru)}</span>`;
 const FR_COLORS = ['#3d8bff', '#2ecc71', '#f39c12', '#e74c3c', '#9b59b6'];
 async function loadRail() {
-  $('fr-date').value = addDays(localToday(), 1);
-  api('/api/rail/stations').then(st => { $('rl-st').innerHTML = st.map(s => `<option value="${esc(s.name)}">`).join(''); })
-    .catch(() => { $('rl-msg').textContent = 'список станций не загрузился'; });
+  $('fr-date').value = $('fr-date').min = addDays(localToday(), 1);     // ordered today, loaded tomorrow at the earliest
+  api('/api/freight/places').then(d => { $('rl-st').innerHTML = d.cities.map(c => `<option value="${esc(c.label)}">${esc(c.region)}</option>`).join('')
+      + d.stations.map(s => `<option value="${esc(s)}">станция</option>`).join(''); })
+    .catch(() => { $('rl-msg').textContent = 'список городов не загрузился'; });
   RMAP = new maplibregl.Map({ container: 'rl-map', center: [72, 47], zoom: 4.2,
     style: { version: 8, sources: { base: { type: 'raster', tileSize: 256, maxzoom: 16, attribution: 'Tiles © Esri',
       tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'] } },
@@ -1140,8 +1247,10 @@ async function loadRail() {
     RMAP.addSource('ban', { type: 'geojson', data: empty });
     RMAP.addLayer({ id: 'ban', type: 'fill', source: 'ban', paint: { 'fill-color': '#e74c3c', 'fill-opacity': 0.15 } });
     RMAP.addLayer({ id: 'ban-line', type: 'line', source: 'ban', paint: { 'line-color': '#e74c3c', 'line-width': 1.5 } });
+    RMAP.addSource('fclosed', { type: 'geojson', data: empty });
     RMAP.addSource('road', { type: 'geojson', data: empty });
     RMAP.addLayer({ id: 'road', type: 'line', source: 'road', paint: { 'line-color': '#f39c12', 'line-width': 3, 'line-opacity': 0.85 } });
+    RMAP.addLayer({ id: 'fclosed', type: 'line', source: 'fclosed', paint: { 'line-color': '#ff4d4d', 'line-width': 6, 'line-opacity': 0.9 } });
     RMAP.addSource('route', { type: 'geojson', data: empty });
     RMAP.addLayer({ id: 'route', type: 'line', source: 'route', paint: { 'line-color': '#3d8bff', 'line-width': 3 } });
     await loadFreightRules();
@@ -1179,6 +1288,7 @@ async function loadFreightRules() {
   } catch (e) { $('fr-rules').innerHTML = '<div class="muted">реестр не загрузился</div>'; }
 }
 async function calcFreight() {
+  if ($('fr-date').value < $('fr-date').min) $('fr-date').value = $('fr-date').min;     // a past or empty date
   const q = new URLSearchParams({ src: $('rl-src').value.trim(), dst: $('rl-dst').value.trim(), tonnes: $('rl-t').value || 1,
     date: $('fr-date').value, cargo: $('rl-c').value, work: $('fr-work').value, scenario: $('fr-scen').checked });
   if (frPts.a) { q.set('a_lat', frPts.a[0]); q.set('a_lon', frPts.a[1]); }
@@ -1204,6 +1314,9 @@ function drawFreightPlan(p) {
         + ` · платные дороги ${money(o.parts.toll)}${o.parts.wait ? ` · простой ${money(o.parts.wait)}` : ''} · остальное ${money(o.parts.other)}`;
     const pills = (o.mode === p.cheapest ? '<span class="pill" style="background:#1f4d2b">дешевле</span> ' : '')
       + (o.mode === p.fastest ? '<span class="pill" style="background:#1d3a5f">быстрее</span> ' : '')
+      + (o.road_risk === 'closed' ? '<span class="pill" style="background:#7a1f1f">дорога закрыта</span> ' : '')
+      + (o.road_risk === 'weather' ? '<span class="pill" style="background:#5a4520">риск погоды</span> ' : '')
+      + (o.kind === 'truck' && p.detour ? '<span class="pill" style="background:#5a4520">в объезд</span> ' : '')
       + (o.spring ? '<span class="pill" style="background:#5a4520">весна</span> ' : '')
       + ((o.wait_days || o.idle_days) ? '<span class="pill" style="background:#4d2b2b">простой</span> ' : '')
       + (o.holiday_h ? '<span class="pill" style="background:#4d2b2b">праздник</span> ' : '')
@@ -1219,25 +1332,48 @@ function drawFreightPlan(p) {
         <div class="muted" style="margin-top:4px">${parts}</div></td></tr>`;
   }).join('');
   $('rl-opt').querySelector('tbody').innerHTML = rows;
-  $('fr-notes').innerHTML = p.notes.map(x => `<div style="margin:4px 0">📅 ${esc(x)}</div>`).join('');
+  const icon = x => /^(Сейчас на маршруте|Объезда)/.test(x) ? '⛔' : /^Фура посчитана в объезд/.test(x) ? '↪️' : /^(Погода|Штормовое)/.test(x) ? '🌨️' : /^ЖД:/.test(x) ? '🚆' : '📅';
+  $('fr-notes').innerHTML = p.notes.map(x => `<div style="margin:4px 0">${icon(x)} ${esc(x)}</div>`).join('');
   $('rl-risks').innerHTML = p.risks.length ? p.risks.map(x => `<div style="margin:4px 0">⚠️ ${esc(x)}</div>`).join('')
     : '<div class="muted">Особых рисков в этом месяце не видно.</div>';
-  $('rl-ass').innerHTML = `ЖД ${int(Math.round(p.rail_km))} км (электрифицировано ${Math.round(p.electrified_share * 100)}%), дорога ${int(Math.round(p.road_km))} км,`
-    + ` платных ${int(Math.round(p.toll_km))} км (по OSM ${int(Math.round(p.toll_osm_km))} км${p.toll_sections.length ? ' + участки 2026 г. из реестра' : ''}).`
+  drawFreightRoad(p);
+  $('rl-ass').innerHTML = (p.rail_km ? `ЖД ${int(Math.round(p.rail_km))} км (электрифицировано ${Math.round(p.electrified_share * 100)}%), ` : 'ЖД — нет станции рядом, ')
+    + `дорога ${int(Math.round(p.road_km))} км,`
+    + ` платных ${int(Math.round(p.toll_km))} км.`
     + ` МРП ${int(p.mrp)} ₸. Дизель ${fmt(p.diesel.price, 0)} ₸/л (${esc(p.diesel.kind)}). ${esc(p.work_ru)}.<br>`
     + p.assumptions.map(x => '• ' + esc(x)).join('<br>');
+}
+// what the trip runs into on the road: numbered roads, tolls, where to sleep, closures
+function drawFreightRoad(p) {
+  const road = p.roads.map(r => r.republican
+    ? `<span class="pill" style="background:#1d3a5f" title="${esc(r.name)}">${esc(r.ref)}</span> ${int(Math.round(r.km))} км` : `<span class="muted">${esc(r.name)} ${int(Math.round(r.km))} км</span>`);
+  const tolls = p.toll_sections.map(t => `${esc(t.name)} — ${int(Math.round(t.km))} км`);
+  const truck = p.options.find(o => o.kind === 'truck' && o.stops && o.stops.length);
+  const stops = truck ? truck.stops.map(s => s.bed
+    ? `после ${fmt(s.after_h, 0)} ч за рулём: <b>${esc(s.bed.name)}</b>, ${int(s.bed.route_km)}-й км пути${s.bed.road ? ` (${esc(s.bed.road.replace(/["«»]/g, ''))}, км ${esc(s.bed.km)})` : ''}${s.bed.services.includes('parking') ? ', стоянка' : ''}`
+    : `после ${fmt(s.after_h, 0)} ч за рулём (~${int(s.km)}-й км): мотеля на карте КазАвтоЖола рядом нет`) : [];
+  $('fr-road').innerHTML = `<div style="font-size:12.5px;line-height:1.8"><b>Дорога</b> (${fmt(p.road_hours, 1)} ч за рулём): ${road.join(' · ')}`
+    + (tolls.length ? `<br><b>Платные участки</b>, ${int(Math.round(p.toll_km))} км: ${tolls.join('; ')}` : '')
+    + (stops.length ? `<br><b>Ночёвка</b> (один водитель): ${stops.join('; ')}` : '')
+    + (p.road_checked ? `<div class="muted" style="font-size:11px">Закрытия проверены ${local(p.road_checked)} (<a href="https://ru.qaj.kz/maps/" target="_blank" rel="noopener">карта КазАвтоЖола</a>)</div>` : '') + '</div>';
 }
 function drawFreightMap(p) {
   if (!RMAP || !RMAP.getSource('route')) return;
   const line = p.path.map(([la, lo]) => [lo, la]), road = p.road_path.map(([la, lo]) => [lo, la]);
-  RMAP.getSource('route').setData({ type: 'Feature', geometry: { type: 'LineString', coordinates: line } });
+  RMAP.getSource('route').setData({ type: 'Feature', geometry: { type: 'LineString', coordinates: line.length ? line : [road[0], road[0]] } });
   RMAP.getSource('road').setData({ type: 'Feature', geometry: { type: 'LineString', coordinates: road } });
+  RMAP.getSource('fclosed').setData({ type: 'FeatureCollection', features: (p.closures || []).filter(c => c.lines).map(c => ({ type: 'Feature',
+    geometry: { type: 'MultiLineString', coordinates: c.lines.map(l => l.map(([la, lo]) => [lo, la])) } })) });
   frMarkers.forEach(m => m.remove());
-  frMarkers = [line[0], line[line.length - 1]].map((c, i) => new maplibregl.Marker({ color: i ? '#e74c3c' : '#2ecc71' }).setLngLat(c).addTo(RMAP));
+  frMarkers = [road[0], road[road.length - 1]].map((c, i) => new maplibregl.Marker({ color: i ? '#e74c3c' : '#2ecc71' }).setLngLat(c).addTo(RMAP));
+  p.options.filter(o => o.kind === 'truck').slice(0, 1).forEach(o => (o.stops || []).forEach(s => { if (!s.bed) return;
+    const el = document.createElement('div'); el.textContent = '🛏'; el.style.fontSize = '18px';
+    frMarkers.push(new maplibregl.Marker({ element: el }).setLngLat([s.bed.lon, s.bed.lat])
+      .setPopup(new maplibregl.Popup().setText(`${s.bed.name}: ${s.bed.services.join(', ')}`)).addTo(RMAP)); }));
   ['a', 'b'].forEach(w => { if (frPts[w]) frMarkers.push(new maplibregl.Marker({ color: '#f1c40f', scale: 0.7 })
     .setLngLat([frPts[w][1], frPts[w][0]]).setPopup(new maplibregl.Popup().setText(w === 'a' ? 'склад отправителя' : 'склад получателя')).addTo(RMAP)); });
   if (frPick) return;
-  const b = line.concat(road).reduce((bb, c) => bb.extend(c), new maplibregl.LngLatBounds(line[0], line[0]));
+  const b = road.concat(line).reduce((bb, c) => bb.extend(c), new maplibregl.LngLatBounds(road[0], road[0]));
   RMAP.fitBounds(b, { padding: 40, maxZoom: 9 });
 }
 const offDays = {
@@ -1331,10 +1467,12 @@ function drawFreightLaws(d) {
 async function loadRailLaws() {
   const d = await api('/api/rail/laws');
   if (d.checked) $('rl-laws-checked').textContent = 'Последняя проверка: ' + local(d.checked) + '.';
+  const today = new Date().toLocaleDateString('sv');                      // YYYY-MM-DD; the portal writes DD/MM/YYYY
+  const over = s => s && s.split('/').reverse().join('-') < today;
   $('rl-laws').innerHTML = d.drafts.length ? '<table><thead><tr><th>Проект</th><th>Тема</th><th>Кто</th><th class="n">Обсуждение до</th></tr></thead><tbody>'
     + d.drafts.map(x => `<tr><td><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title)}</a></td>
         <td>${x.topics.map(t => `<span class="pill" style="background:#2d313a">${esc(t)}</span>`).join(' ')}</td>
-        <td class="muted">${esc(x.org)}</td><td class="n">${esc(x.deadline)}</td></tr>`).join('') + '</tbody></table>'
+        <td class="muted">${esc(x.org)}</td><td class="n">${esc(x.deadline)}${over(x.deadline) ? '<div class="muted" style="font-size:11px">закончилось</div>' : ''}</td></tr>`).join('') + '</tbody></table>'
     : '<div class="muted">Пока подходящих проектов не найдено.</div>';
 }
 async function loadRailMonthly() {

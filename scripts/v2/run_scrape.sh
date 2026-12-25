@@ -112,10 +112,15 @@ LOCK="$M/.train.lock"   # directory lock (mkdir is atomic; flock is missing on m
   if [ $((H % 3)) -eq 0 ] && [ "$MIN" -lt 30 ]; then
     "$PY" closures.py | tail -n 1; echo "closures exit ${PIPESTATUS[0]}"
   fi
+  # closed sections of the republican roads and storm warnings (КазАвтоЖол's public map), once an hour:
+  # data/roads/status.json for the freight calculator + the history of closures
+  if [ "$MIN" -lt 30 ]; then
+    timeout 120 "$PY" ../rail/road_status.py | awk 'NR <= 4'; echo "road status exit ${PIPESTATUS[0]}"
+  fi
   # freight calculator (scripts/rail, country-wide, so only here): draft laws on fuel / roads /
   # freight from legalacts.egov.kz (new ones -> Telegram) and the monthly diesel price; once a day
   if [ "$H" -eq 9 ] && [ "$MIN" -lt 30 ]; then
-    timeout 900 "$PY" ../rail/laws.py | awk 'NR <= 4'; echo "laws exit ${PIPESTATUS[0]}"
+    timeout 900 "$PY" ../rail/laws.py | awk 'NR <= 3 || /^laws/'; echo "laws exit ${PIPESTATUS[0]}"
     timeout 300 "$PY" ../rail/fuel.py fetch; echo "fuel exit $?"
   fi
 } >> "$LOG" 2>&1
