@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import html
+import http.client
 import json
 import re
 import sys
@@ -43,6 +44,8 @@ LISTS = {"Транспорт и коммуникации": {"categoryId": 806}, 
          "Министерство внутренних дел": {"governmentId": 670},       # road rules
          "Министерство труда": {"governmentId": 1733738}}            # moved days off
 LIST_PAGES = 10
+TIMEOUT, TRIES = 20, 4             # a page takes 1-4 s, but some requests hang (25.12.2026: 4 of 14, from two addresses,
+                                   # no answer in 60 s either): do not wait long, ask again
 MAX_FAILS = 3                      # pages that did not load: the portal is down, leave the rest for tomorrow
 # --search: words for the portal's search, which looks in closed discussions too (results by relevance, all years)
 SEARCH = ("на платной основе", "тяжеловесных", "дизельного топлива", "нефтепродуктов", "железнодорожного транспорта",
@@ -72,27 +75,32 @@ EXCLUDE = [r"социальн\w* (?:поддержк|помощ)", r"специ�
            r"^(?!.*\bгруз(?!обагаж)).*пассажир"]                    # passengers only, no freight in the title
 
 
+def _get(op, url: str, label) -> bytes | None:
+    """An answer of the portal, compressed (a list page is 86 KB instead of 1.2 MB); None if it stays silent."""
+    req = urllib.request.Request(url, headers={"Accept-Encoding": "gzip"})
+    for k in range(TRIES):
+        try:
+            with op.open(req, timeout=TIMEOUT) as r:
+                body = r.read()
+                return gzip.decompress(body) if r.headers.get("Content-Encoding") == "gzip" else body
+        except (OSError, EOFError, http.client.HTTPException) as e:     # timeouts, resets, HTTP errors, a cut page
+            print(f"  {label}: {type(e).__name__} ({k + 1}/{TRIES})", flush=True)
+            if k + 1 < TRIES:
+                time.sleep(5 * (k + 1))
+    return None
+
+
 def _opener():
+    """A session that gets Russian titles (the topics are Russian words); None if the portal is down."""
     op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
     op.addheaders = [("User-Agent", "Mozilla/5.0"), ("Accept-Language", "ru")]
-    op.open(f"{BASE}/application/changelang?lang=ru", timeout=60).read()      # Russian titles
-    return op
+    return None if _get(op, f"{BASE}/application/changelang?lang=ru", "language") is None else op
 
 
-def _page(op, query: dict, tries: int = 2) -> str | None:
-    """One page of a list or of the search; the portal is slow at times: one more try, None if it stays down.
-    Compressed it is 86 KB instead of 1.2 MB."""
-    req = urllib.request.Request(f"{BASE}/list?{urllib.parse.urlencode(query)}", headers={"Accept-Encoding": "gzip"})
-    for k in range(tries):
-        try:
-            with op.open(req, timeout=45) as r:
-                body = r.read()
-                return (gzip.decompress(body) if r.headers.get("Content-Encoding") == "gzip" else body).decode(
-                    "utf-8", "replace")
-        except (OSError, EOFError) as e:          # timeouts, resets, HTTP errors, a cut page
-            print(f"  {query}: {type(e).__name__} ({k + 1}/{tries})", flush=True)
-            time.sleep(10 * (k + 1))
-    return None
+def _page(op, query: dict) -> str | None:
+    """One page of a list or of the search."""
+    body = _get(op, f"{BASE}/list?{urllib.parse.urlencode(query)}", query)
+    return None if body is None else body.decode("utf-8", "replace")
 
 
 def _text(fragment: str) -> str:
@@ -155,6 +163,9 @@ def fetch(queries: list[dict], pages: int) -> list[dict]:
     the search is not sorted by date)."""
     cutoff = (datetime.now(ALMATY) - timedelta(days=KEEP_DAYS)).strftime("%Y-%m-%d")
     op, out, fails = _opener(), [], 0
+    if op is None:
+        print("  the portal does not answer, stopped", flush=True)
+        return out
     for q in queries:
         for pg in range(1, pages + 1):
             page = _page(op, {**q, "page": pg})

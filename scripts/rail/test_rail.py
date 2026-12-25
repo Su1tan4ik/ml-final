@@ -12,13 +12,16 @@ operator's own geometry of the 2026 toll sections stands in for the road graph):
   4. closures and storm warnings laid on a route, the way round a shut road, weather risk thresholds
   5. a whole plan, the day-by-day scan and the timeline of rule changes on the synthetic route
   6. draft laws: topics by title, the ministries' lists read to the end (a draft published late sits deep in them),
-     a portal that is down, drafts older than a year dropped
+     a portal that hangs or is down, drafts older than a year dropped
   7. with the OSM graphs present (data/rail/raw): a city wins over a station of the same name
 
     cd scripts/rail && python test_rail.py
 """
 from __future__ import annotations
 
+import contextlib
+import gzip
+import io
 from datetime import date, datetime, time, timedelta
 
 import numpy as np
@@ -339,10 +342,10 @@ def test_draft_laws():
              3: card(70, grain, 0, -14) + card(60, "О порядке перевозки грузов в старых вагонах", 500),
              4: card(50, "О правилах перевозки грузов прошлых лет", 700)}
     asked = []
-    real = L._opener, L._page, L.time.sleep
-    L._opener, L.time.sleep = (lambda: None), (lambda s: None)
+    real = L._opener, L._page, L.time.sleep, L.urllib.request.build_opener
+    L._opener, L.time.sleep = (lambda: "session"), (lambda s: None)
     try:
-        L._page = lambda op, q, tries=2: asked.append(q["page"]) or lists.get(q["page"], "")
+        L._page = lambda op, q: asked.append(q["page"]) or lists.get(q["page"], "")
         drafts = L.fetch([{"governmentId": 814}], 10)
         assert asked == [1, 2, 3, 4], "stops at the first page with nothing of the last year"
         d = next(x for x in drafts if x["id"] == 70)
@@ -354,11 +357,33 @@ def test_draft_laws():
         rows, new = L.merge([known, stale], drafts, now)
         assert not new and [(x["id"], x["deadline"], x["found_at"]) for x in rows] == [(70, day(-14), "2026-12-01 09:00")]
         asked.clear()
-        L._page = lambda op, q, tries=2: asked.append(q)
+        L._page = lambda op, q: asked.append(q)
         assert L.fetch([{"governmentId": i} for i in range(7)], 10) == [] and len(asked) == L.MAX_FAILS
+
+        L._opener, L._page = real[:2]             # requests that hang, the very first one (language) included
+
+        class Answer(io.BytesIO):
+            headers = {"Content-Encoding": "gzip"}
+
+        class Portal:
+            def __init__(self, hangs):
+                self.hangs, self.asked = hangs, 0
+
+            def open(self, req, timeout):
+                self.asked += 1
+                if self.asked <= self.hangs:
+                    raise TimeoutError
+                return Answer(gzip.compress(lists[3].encode()))
+
+        L.urllib.request.build_opener = lambda *a: portal
+        with contextlib.redirect_stdout(io.StringIO()):
+            portal = Portal(hangs=L.TRIES - 1)
+            assert [x["id"] for x in L.fetch([{"governmentId": 814}], 1)] == [70, 60], "asked again, then read"
+            portal = Portal(hangs=1000)
+            assert L.fetch([{"governmentId": 814}], 10) == [] and portal.asked == L.TRIES, "down: no crash, no list requests"
     finally:
-        L._opener, L._page, L.time.sleep = real
-    print("ok: draft laws — topics, the lists read to the end, a portal that is down, a year of history")
+        L._opener, L._page, L.time.sleep, L.urllib.request.build_opener = real
+    print("ok: draft laws — topics, the lists read to the end, a portal that hangs or is down, a year of history")
 
 
 def test_places_with_graphs():
