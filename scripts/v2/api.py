@@ -990,12 +990,15 @@ def health():
     nothing stuck in the database. Cached 60 s — the page header polls it."""
     import time
     import health as H
-    key = f"{current_city()}:health"
+    city = current_city()
+    key = f"{city}:health"
+    # another city's dumps lie in its own folder, mounted like its models; not mounted = the check is skipped
+    dumps = H.BACKUPS if city == DEFAULT_CITY else os.environ.get(f"BACKUPS_DIR_{city.upper()}")
     hit = _cache.get(key)
     if hit and time.monotonic() - hit[0] < 60:
         return hit[1]
     with connect() as c:
-        val = H.summary(H.checks(c, _models_dir(current_city())))
+        val = H.summary(H.checks(c, _models_dir(city), backups=Path(dumps) if dumps else None))
     _cache[key] = (time.monotonic(), val)
     return val
 

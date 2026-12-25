@@ -53,8 +53,9 @@ def _has(conn, table: str) -> bool:
     return conn.execute("SELECT to_regclass(%s)", (table,)).fetchone()[0] is not None
 
 
-def checks(conn, models: Path | None = None, now: datetime | None = None) -> list[dict]:
-    """All checks for the database behind conn. models = the city's model folder (None: skip)."""
+def checks(conn, models: Path | None = None, now: datetime | None = None,
+           backups: Path | None = BACKUPS) -> list[dict]:
+    """All checks for the database behind conn. models, backups = the city's own folders (None: skip)."""
     now = now or datetime.now(timezone.utc)
     local = now.astimezone(ALMATY)
     after_nightly = local.hour >= NIGHTLY_DONE_HOUR
@@ -120,8 +121,8 @@ def checks(conn, models: Path | None = None, now: datetime | None = None) -> lis
             out.append(_check("locks", _level(age, *LOCK_AGE_H), f"{name} держится {age:.1f} ч"))
 
     # only where backups are made (the server): data/v2/backups exists
-    if BACKUPS.exists():
-        dumps = sorted(BACKUPS.glob(f"{conn.info.dbname}-*.dump"), key=lambda p: p.stat().st_mtime)
+    if backups is not None and backups.exists():
+        dumps = sorted(backups.glob(f"{conn.info.dbname}-*.dump"), key=lambda p: p.stat().st_mtime)
         if not dumps:
             out.append(_check("backup", "fail", "бэкапов базы нет"))
         else:

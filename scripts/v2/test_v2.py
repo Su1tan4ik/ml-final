@@ -831,8 +831,51 @@ def test_city_param():
     print("ok: ?city= -> that city's database per request; unknown city 400; its model files if mounted")
 
 
+def test_health_backups():
+    """/api/health looks for a city's dumps in that city's own folder: another city's folder is mounted into the
+    API (BACKUPS_DIR_<CITY>); not mounted = the check is skipped, not a false "no backups"."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    import api
+    import db
+    import health
+
+    @contextmanager
+    def empty_db():                               # no tables: the other checks are skipped or say "no data"
+        yield SimpleNamespace(info=SimpleNamespace(dbname=db.db_name()),
+                              execute=lambda *a: SimpleNamespace(fetchone=lambda: (None,), fetchall=list))
+
+    client, var = TestClient(api.app), "BACKUPS_DIR_ASTANA"
+
+    def backup(city):
+        api._cache.clear()
+        checks = client.get(f"/api/health?city={city}").json()["checks"]
+        return next((c for c in checks if c["name"] == "backup"), None)
+
+    real, old = (api.connect, health.BACKUPS), os.environ.pop(var, None)
+    with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+        try:
+            api.connect, health.BACKUPS = empty_db, Path(a)
+            (Path(a) / f"{db.db_name()}-2026-12-25.dump").write_bytes(b"x")
+            assert backup("almaty")["status"] == "ok"
+            assert backup("astana") is None
+            os.environ[var] = b
+            assert backup("astana")["status"] == "fail", "mounted and empty: a real problem"
+            (Path(b) / "traffic_astana-2026-12-25.dump").write_bytes(b"x")
+            assert backup("astana")["status"] == "ok" and "traffic_astana-2026-12-25" in backup("astana")["detail"]
+        finally:
+            api.connect, health.BACKUPS = real
+            api._cache.clear()
+            os.environ.pop(var, None)
+            if old is not None:
+                os.environ[var] = old
+    print("ok: a city's database dumps are looked for in its own folder")
+
+
 if __name__ == "__main__" and "--db" not in __import__("sys").argv:
     test_city_param()
+    test_health_backups()
     test_transfer()
     test_compare_models()
     test_red_source_serving()

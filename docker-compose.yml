@@ -41,11 +41,13 @@ services:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}   # optional: closures read by Claude (closures_llm.py)
       MLFLOW_TRACKING_URI: http://mlflow:5000     # experiment log (train_v2.log_mlflow); missing server = skipped
       MODELS_DIR_ASTANA: /app/models_astana       # API: Astana's models (/api/report?city=astana)
+      BACKUPS_DIR_ASTANA: /app/backups_astana     # API: Astana's database dumps (/api/health?city=astana)
     volumes:
       - ./data:/app/data
       - ./models_v2:/app/models_v2
       # another city's models, read only, for the API (its collector: deploy/city-collector.yml)
       - ${ASTANA_DIR:-../astana-traffic}/models_v2:/app/models_astana:ro
+      - ${ASTANA_DIR:-../astana-traffic}/data/v2/backups:/app/backups_astana:ro
     ports:
       - "${API_BIND:-127.0.0.1}:${API_PORT:-8002}:8002"
 
